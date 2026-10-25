@@ -62,3 +62,7 @@ Thumbs.db
 *.zip
 *.tar.gz
 
+
+# Local manuscript and submission packages
+paper/
+submission/

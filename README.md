@@ -14,7 +14,7 @@
 **Affiliation:** AeroMyne, Solapur, Maharashtra 413305, India  
 **Preprint:** [SSRN Electronic Journal (doi:10.2139/ssrn.7539041)](https://doi.org/10.2139/ssrn.7539041)  
 **Figshare Archive:** [doi:10.6084/m9.figshare.33986668](https://doi.org/10.6084/m9.figshare.33986668)  
-**Target Publication:** *Physical Review Fluids* / *AIAA Journal* (Under Review)  
+**Journal Status:** Under Review in *Physics of Fluids* (AIP Publishing)  
 
 ---
 
@@ -333,9 +333,9 @@ If you use this codebase, neural surrogate weights, or numerical benchmark datas
 @article{kamble2026pinncombustor,
   title     = {Physics-Informed Neural Networks for 3D Aerodynamic and Reacting Flow Reconstruction in a Hydrogen Swirl Aero-Engine Combustor},
   author    = {Kamble, Prashant Suresh},
-  journal   = {SSRN Electronic Journal},
+  journal   = {Physics of Fluids},
   year      = {2026},
-  note      = {Under Review},
+  note      = {Under Review in Physics of Fluids (AIP Publishing)},
   doi       = {10.2139/ssrn.7539041},
   url       = {https://doi.org/10.2139/ssrn.7539041}
 }
@@ -361,4 +361,4 @@ If you use this codebase, neural surrogate weights, or numerical benchmark datas
 * **ORCID:** [0009-0005-4228-3795](https://orcid.org/0009-0005-4228-3795)
 * **Affiliation:** AeroMyne, Solapur, Maharashtra 413305, India
 * **Preprint:** [SSRN Electronic Journal (doi:10.2139/ssrn.7539041)](https://doi.org/10.2139/ssrn.7539041)
-* **Target Publication:** *Physical Review Fluids* / *AIAA Journal* (Under Review)
+* **Journal Status:** Under Review in *Physics of Fluids* (AIP Publishing)
