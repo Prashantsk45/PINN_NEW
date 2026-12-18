@@ -230,9 +230,7 @@ Tracks peak flame temperature $T_{\max}(\Phi)$ and plane-averaged combustor pres
 │   ├── collocation_sampler.py          # 4D Latin Hypercube Sampling & boundary sampling
 │   ├── data_loader.py                  # Multi-throttle CFD ingestion with leakage assertions
 │   ├── train.py                        # Two-stage AdamW + L-BFGS training (DA-PINN & Data-Only)
-│   ├── evaluate.py                     # Blind holdout, PDE RMS, & interpolation benchmark auditor
-│   ├── generate_figures_synced.py      # Synced figure generator (Figs. 3-10 from real logs/CSVs)
-│   └── plot_figure1_clean.py           # Clean Fig. 1 domain & CTRZ/CORZ topology schematic
+│   └── evaluate.py                     # Blind holdout, PDE RMS, & interpolation benchmark auditor
 │
 ├── models/                             # Trained Neural Surrogate Checkpoints
 │   ├── best_multi_physics_model.pt     # 2.1 MB FP32 DA-PINN checkpoint (526,380 weights)
@@ -299,17 +297,13 @@ with torch.no_grad():
     print("Predicted static temperature:", predictions["T"].item(), "K")
 ```
 
-### 3. Executing Full Training, Holdout Audit, & Figure Generation
+### 3. Executing Full Model Training & Holdout Audit
 ```bash
 # Train both DA-PINN and matched Data+BC-only control (1,500 AdamW + 250 L-BFGS)
 python src/train.py
 
 # Run blind holdout audit (Phi = 0.70), PDE RMS check, and linear interpolation baseline
 python src/evaluate.py
-
-# Regenerate Fig. 1 and Figs. 3-10 directly from logged JSON/CSV outputs
-python src/plot_figure1_clean.py
-python src/generate_figures_synced.py
 ```
 
 ---
