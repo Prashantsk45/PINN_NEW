@@ -27,7 +27,7 @@ Purely data-driven neural networks struggle on sparse interior measurements due 
 <p align="center">
   <img src="figures/figure_2_neural_architecture.png" width="95%" alt="DA-PINN Neural Architecture Schematic">
   <br>
-  <em>Schematic of the DA-PINN architecture mapping 4D inputs $(x, y, z, \Phi)$ through a 128-feature Gaussian Fourier layer and a 6-block SiLU ResNet (192 units per block) to 11 physical output fields evaluated under the composite physics-informed loss $\mathcal{L}_{\text{total}}(\theta)$.</em>
+  <em>Schematic of the DA-PINN architecture mapping 4D inputs $(x, y, z, \Phi)$ through a 128-feature Gaussian Fourier layer and a 6-block SiLU ResNet (192 units per block) to 12 output channels (including $q''_{\text{wall}}$ and an untrained $X_{\text{NO}}$ slot) evaluated under the 7-term composite physics-informed loss $\mathcal{L}_{\text{total}}(\theta)$.</em>
 </p>
 
 ### Key Verified Highlights (Blind Holdout $\Phi = 0.70$)
