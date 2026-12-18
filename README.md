@@ -7,7 +7,7 @@
 [![Physics: 3D%20Favre--RANS%20%2B%20Kinetics](https://img.shields.io/badge/Physics-3D%20Favre--RANS%20%2B%20Kinetics-blueviolet.svg)]()
 [![Optimization: AdamW%20%2B%20L--BFGS%20%7C%20ReLoBRaLo](https://img.shields.io/badge/Optimization-AdamW%20%2B%20L--BFGS%20%7C%20ReLoBRaLo-brightgreen.svg)]()
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python: 3.11 | PyTorch: 2.5](https://img.shields.io/badge/Python-3.11%20%7C%20PyTorch%202.5-brightgreen.svg)]()
+[![Python: 3.11+ | PyTorch: 2.12](https://img.shields.io/badge/Python-3.11%2B%20%7C%20PyTorch-2.12-brightgreen.svg)]()
 
 **Author:** [Prashant Suresh Kamble](https://orcid.org/0009-0005-4228-3795)  
 **Email:** [prashantsk.272@gmail.com](mailto:prashantsk.272@gmail.com)  
@@ -20,73 +20,67 @@
 
 ## 1. Executive Summary
 
-Transitioning commercial aviation to neat hydrogen ($\text{H}_2$) offers a direct route to zero in-flight carbon emissions, supported by an exceptional gravimetric energy density of $120.9\,\text{MJ/kg}$. However, simulating 3D reacting hydrogen swirl combustion across dynamic engine flight envelopes demands **tens of CPU-hours per flight point** ($48.2\,\text{CPU-hours}$ on multi-core clusters), creating an insurmountable computational barrier for onboard propulsion digital twins, real-time health monitoring, and fast multi-throttle screening.
+Transitioning commercial aviation to neat hydrogen ($\text{H}_2$) offers a direct route to zero in-flight carbon emissions, supported by an exceptional gravimetric lower heating value of $120.9\,\text{MJ/kg}$. However, simulating 3D reacting hydrogen swirl combustion across dynamic engine flight envelopes demands **tens of CPU core-hours per flight point** ($7,200\,\text{s}$ / $32.0\,\text{CPU core-hours}$ on a 16-core workstation), motivating continuous surrogate models for rapid steady-state parametric screening.
 
-Purely data-driven black-box neural networks evaluate in milliseconds but suffer from critical failure modes:
-1. **Low-Frequency Spectral Bias:** Missing sharp velocity gradients across annular shear layers and localized sub-millimeter reaction fronts.
-2. **Physical Non-Realizability:** Outputting unphysical negative eddy viscosities ($\nu_t < 0$), negative temperatures ($T < 0\,\text{K}$), or negative chemical species concentrations ($X_k < 0$).
-3. **Conservation Violations:** Generating artificial mass imbalances, momentum dissipation, and non-divergence-free flowfields.
-
-To eliminate these barriers, this repository introduces a **Data-Assisted Physics-Informed Neural Network (DA-PINN)** framework that integrates continuous Favre-averaged Navier-Stokes momentum, mass continuity, radial swirl equilibrium, sensible energy conservation, and finite-rate chemical species transport directly into the neural loss functional via automatic differentiation.
+Purely data-driven neural networks struggle on sparse interior measurements due to spectral bias across steep annular shear layers and lack of physical conservation regularization. To address this, this repository implements a **Data-Assisted Physics-Informed Neural Network (DA-PINN)** framework that embeds continuous Favre-averaged Navier-Stokes momentum (with variable-coefficient stress divergence), mass continuity, radial swirl equilibrium, sensible energy conservation, and $\text{H}_2$ species transport into a 6-block Fourier-ResNet architecture trained with 7-term dynamic ReLoBRaLo loss balancing.
 
 <p align="center">
   <img src="figures/figure_2_neural_architecture.png" width="95%" alt="DA-PINN Neural Architecture Schematic">
   <br>
-  <em>Figure 1: Schematic of the Data-Assisted Physics-Informed Neural Network (DA-PINN): 4D coordinate input $(x,y,z,\Phi)$ mapped via 128-dimensional Gaussian Fourier feature embeddings into a 6-block deep ResNet backbone (192 units/block with SiLU activations), feeding three decoupled non-negative physical heads governed by dynamic ReLoBRaLo loss balancing.</em>
+  <em>Schematic of the DA-PINN architecture mapping 4D inputs $(x, y, z, \Phi)$ through a 128-feature Gaussian Fourier layer and a 6-block SiLU ResNet (192 units per block) to 11 physical output fields evaluated under the composite physics-informed loss $\mathcal{L}_{\text{total}}(\theta)$.</em>
 </p>
 
-### Key Performance & Physical Highlights
-* **Vortex Breakdown & Stagnation Point:** Captures the Central Toroidal Recirculation Zone (CTRZ), predicting the forward stagnation point at $z_{\text{stag}} = 4.50\,\text{mm}$ vs. $4.20\,\text{mm}$ in CFD ($|\Delta z_{\text{stag}}| = 0.30\,\text{mm}$, $0.35\%$ of chamber diameter).
-* **Zero-Shot Blind Holdout Generalization:** On an unseen Approach flight condition ($\Phi = 0.70$, $N = 1,218$ fluid points), the surrogate achieves $R^2 = 0.9523$ for axial velocity ($W_z$), $R^2 = 0.9479$ for static temperature ($T$), and $R^2 = 0.8453$ for liner wall heat flux ($q''_{\text{wall}}$).
-* **Thermal Fidelity:** Matches volume peak flame temperature within $8.7\,\text{K}$ ($2435.7\,\text{K}$ vs. $2426.9\,\text{K}$, $0.36\%$ error) and tracks combustor pressure drop within $2.76\%$.
-* **Aerodynamic Flashback Immunity:** Correctly evaluates near-nozzle velocity safety margins ($[U_{\text{local}}/S_{\text{T}}]_{\text{min}} = 4.65 > 1.0$), proving aerodynamic self-holding across the flight envelope.
-* **Millisecond Edge Inference & Extreme Compression:** Evaluates the complete 3D spatial flowfield in **$1.58\,\text{seconds}$** on a single laptop GPU ($> 4,500\times$ speedup) and evaluates single 2D planar slices in **$38.4\,\text{ms}$** ($> 1.8 \times 10^5\times$ speedup), while compressing **$14.8\,\text{GB}$** of CFD mesh and solution files into a **$2.1\,\text{MB}$** neural parameter checkpoint ($> 7,000\times$ compression).
+### Key Verified Highlights (Blind Holdout $\Phi = 0.70$)
+* **Strict Blind Holdout Integrity:** Trained exclusively on $\Phi \in \{0.55, 0.895, 1.00\}$ (archived in `data/split_manifest.json` with runtime leakage assertions in `src/data_loader.py`) and evaluated on the strictly withheld Approach condition ($\Phi = 0.70$, $N = 1,218$ interior rake points; $N = 13,409$ liner surface points over $z \in [0, 110]\,\text{mm}$).
+* **Vortex Breakdown & CTRZ Reverse Flow:** Resolves continuous reverse flow along the chamber centerline ($z \in [0, 110]\,\text{mm}$), reaching $W_{z,\min} = -22.88\,\text{m/s}$ at $z = 25.0\,\text{mm}$ against $-24.17\,\text{m/s}$ in CFD, while cylindrical swirl projection $V_\theta = (xv - yu)/r$ preserves axisymmetric swirl ($R^2 = 0.9895$).
+* **Blind Holdout Field Accuracy:** Achieves $R^2 = 0.9962$ ($W_z$, $5.37\%$ Rel. $L_2$), $0.9895$ ($V_\theta$, $7.87\%$), $0.9871$ ($T$, $4.43\%$), $0.7955$ ($p$, $6.89\%$), $0.8743$ ($X_{\text{OH}}$, $28.61\%$), and $0.7650$ ($|q''_{\text{wall}}|$, $26.65\%$), tracking plane-averaged combustor pressure drop within $2.96\%$ ($1273.4\,\text{Pa}$ vs. $1312.2\,\text{Pa}$).
+* **Baseline Trade-Offs:** Outperforms direct linear $\Phi$-interpolation ($0.55 \leftrightarrow 0.895$) on static temperature ($4.43\%$ vs. $4.47\%$) and static pressure ($6.89\%$ vs. $7.04\%$) while providing continuous 3D off-rake evaluation regularized by conservation laws (unweighted PDE RMS residuals $4.37 \times 10^{-3}\text{--}1.44 \times 10^{-1}$).
+* **Compact Parameter Footprint:** Stores the multi-throttle steady surrogate in a $2.1\,\text{MB}$ FP32 checkpoint ($526,380$ parameters), trained in $34.83\,\text{minutes}$ on CPU.
 
 <p align="center">
   <img src="figures/figure_1_architecture_and_domain.png" width="95%" alt="Combustor Architecture and Measurement Rakes">
   <br>
-  <em>Figure 2: Multi-throttle pure hydrogen swirl aero-engine combustor geometry: (a) Single-sector assembly detailing the $85 \times 85 \times 114\,\text{mm}^3$ quartz enclosure, $4.5\,\text{mm}$ recessed coaxial dual-swirl injector, circular exhaust chimney, and seven canonical transverse measurement rakes ($z = 5\text{--}80\,\text{mm}$); (b) Aerodynamic flow topology showing the CTRZ reverse flow bubble, forward stagnation point, and inner flame anchor.</em>
+  <em>Combustor domain and aerodynamic flow topology: (a) chamber cross-section with the coaxial swirl nozzle, center hub, and seven transverse measurement rakes ($z = 5\text{--}80\,\text{mm}$); (b) schematic of the central toroidal recirculation zone (CTRZ, $W_z < 0$), forward stagnation point ($z_{\text{start}} \approx 2.50\,\text{mm}$), inner shear layers, and corner recirculation zones (CORZ).</em>
 </p>
 
 ---
 
 ## 2. Multi-Point Flight Operating Envelope & Data Strategy
 
-The neural surrogate is continuously parameterized over the 4D input space $(x, y, z, \Phi)$ across the commercial aero-engine flight operating envelope:
+The neural surrogate is parameterized over $(x, y, z, \Phi)$ across four steady ANSYS Fluent 2025 R2 operating points (20-species non-premixed PDF hydrogen-air model, SST $k$-$\omega$, Discrete Ordinates radiation):
 
 | Flight Operating Point | Equivalence Ratio ($\Phi$) | Thermal Power $P_{\text{th}}$ [kW] | Fuel Velocity $U_{\text{fuel}}$ [m/s] | Air Mass Flow $\dot{m}_{\text{air}}$ [g/s] | Supervised Data Role | Supervision Points |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Lean Idle** | **0.550** | 85.7 | 21.6 | 44.15 | Sparse Training Anchor | 1,218 fluid + 509 wall |
-| **Approach** | **0.700** | 109.1 | 27.5 | 44.15 | **100% Blind Zero-Shot Holdout** | **1,218 fluid + 1,527 wall** |
-| **Cruise Baseline** | **0.895** | 139.4 | 35.3 | 44.15 | Sparse Training Anchor | 1,218 fluid + 509 wall |
-| **Maximum Takeoff** | **1.000** | 155.7 | 39.4 | 44.15 | Sparse Training Anchor | 1,218 fluid + 509 wall |
+| **Lean Idle** | **0.550** | 85.7 | 21.6 | 44.15 | Training Pool (80/20 split) | 1,218 fluid + 1,032 liner wall |
+| **Approach** | **0.700** | 109.1 | 27.5 | 44.15 | **Strictly Blind Holdout** | **1,218 fluid + 13,409 liner wall** |
+| **Cruise Baseline** | **0.895** | 139.4 | 35.3 | 44.15 | Training Pool (80/20 split) | 1,218 fluid + 1,032 liner wall |
+| **Maximum Takeoff** | **1.000** | 155.7 | 39.4 | 44.15 | Training Pool (80/20 split) | 1,218 fluid + 1,032 liner wall |
 
-* **Total Interior Collocation:** $N_{\text{pde}} = 80,000$ points ($45\%$ concentrated in the high-shear flame anchor core, dynamically perturbed every 100 epochs).
-* **Boundary Collocation:** $N_{\text{bc}} = 10,000$ points ($2,500$ each on swirler inlet, dump plane, quartz liner, and chimney exit).
-* **Residual-Based Adaptive Refinement (RAR):** $N_{\text{rar}} = 20,000$ candidates evaluated every 500 epochs to append the highest $10\%$ residual coordinates.
+* **Pooled Training Split (`split_manifest.json`):** $3,654$ interior rake samples ($2,923$ train / $731$ test) and $3,096$ liner wall samples ($z \in [0, 110]\,\text{mm}$; $2,476$ train / $620$ test).
+* **Interior Collocation:** $N_{\text{pde}} = 80,000$ 4D Latin Hypercube points (mini-batch size $256$).
+* **Boundary Collocation:** $N_{\text{bc}} = 10,000$ points ($2,500$ each on swirler inlet, dump plane, quartz liner, and exit).
 
 ---
 
-## 3. Master Multi-Physics Validation Matrix
+## 3. Blind Holdout Verification Matrix ($\Phi = 0.70$)
 
-Quantitative verification at the unseen Approach flight condition ($\Phi = 0.700$) evaluated against high-fidelity ANSYS Fluent 2025 R2 finite-volume benchmark data:
+Quantitative verification at the strictly withheld Approach condition ($\Phi = 0.70$) against ANSYS Fluent 2025 R2 across $N = 1,218$ interior rake points ($y = 0$) and $N = 13,409$ liner surface points ($z \in [0, 110]\,\text{mm}$):
 
-| Physical Field / Diagnostic Metric | Symbol | Benchmark CFD (Fluent 2025 R2) | DA-PINN Surrogate (Zero-Shot) | Absolute / Relative Error | Determination $R^2$ | Status |
+| Physical Field / Metric | Symbol | $R^2$ Score | RMSE | MAE | NRMSE | Relative $L_2$ Error |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Forward Stagnation Point** | $z_{\text{stag}}$ | $4.20\text{ mm}$ | **$4.50\text{ mm}$** | $\Delta z = 0.30\text{ mm}$ ($0.35\% D$) | --- | **Validated** |
-| **Peak Annular Jet Velocity ($z=5\text{ mm}$)** | $W_{z,\text{max}}$ | $+137.26\text{ m/s}$ | **$+111.51\text{ m/s}$** | $\text{RMSE} = 1.04\text{ m/s}$ (local rake) | $0.9989$ | **Validated** |
-| **CTRZ Reverse Flow Velocity** | $W_{z,\text{min}}$ | $-24.17\text{ m/s}$ | **$-19.90\text{ m/s}$** | Captures core vortex trough | $0.9805$ ($z=15\text{ mm}$) | **Validated** |
-| **Overall Axial Velocity Field** | $W_z$ | $[-24.17, +137.26]\text{ m/s}$ | **$[-19.90, +111.51]\text{ m/s}$** | $\text{RMSE} = 6.10\text{ m/s}$, $\text{MAE} = 4.11\text{ m/s}$ | **$0.9523$** | **Validated** |
-| **Tangential Swirl Velocity Field** | $V_\theta$ | $[-5.33, +47.40]\text{ m/s}$ | **$[-7.06, +61.94]\text{ m/s}$** | $\text{RMSE} = 5.31\text{ m/s}$, $\text{MAE} = 3.31\text{ m/s}$ | **$0.7847$** | **Validated** |
-| **Radial Pressure Traverses ($z \le 25\text{ mm}$)** | $p(r)$ | $[46.8, 651.3]\text{ Pa}$ | **$[75.2, 595.0]\text{ Pa}$** | $\text{RMSE} = 18.42\text{ Pa}$, $\text{Rel. } L_2 = 7.97\%$ | **$0.9932$** | **Validated** |
-| **Combustor Aerodynamic Pressure Drop** | $\Delta P$ | $1312.2\text{ Pa}$ | **$1276.0\text{ Pa}$** | $\Delta P = 36.2\text{ Pa}$ ($2.76\%$) | --- | **Validated** |
-| **Static Temperature Field** | $T$ | $[428.3, 2411.2]\text{ K}$ | **$[558.7, 2290.0]\text{ K}$** | $\text{RMSE} = 143.7\text{ K}$, $\text{MAE} = 103.9\text{ K}$ | **$0.9479$** | **Validated** |
-| **Peak Volume Flame Temperature** | $T_{\text{max}}$ | $2426.9\text{ K}$ | **$2435.7\text{ K}$** | $\Delta T = 8.7\text{ K}$ ($0.36\%$) | --- | **Validated** |
-| **Hydroxyl Radical Pool ($z \le 15\text{ mm}$)** | $X_{\text{OH}}$ | $[0.00, 7.61] \times 10^{-3}$ | **$[0.00, 4.51] \times 10^{-3}$** | $\text{RMSE} = 0.099 \times 10^{-3}$ (shear zone) | **$0.9135$** | **Validated** |
-| **Combustor Liner Wall Heat Flux** | $q''_{\text{wall}}$ | $[0.0, 864.2]\text{ kW/m}^2$ | **$[28.3, 551.4]\text{ kW/m}^2$** | $\text{RMSE} = 46.8\text{ kW/m}^2$, $\text{MAE} = 32.0\text{ kW/m}^2$ | **$0.8453$** | **Validated** |
-| **Near-Nozzle Flashback Margin Index** | $M_{\text{flash}}$ | $4.72$ (min $1.41$) | **$4.65$ (min $1.41$)** | $> 1.0$ across entire liner & lip | --- | **Verified** |
-| **Full 3D Solution Wall-Time** | $t_{\text{sol}}$ | $7,200\text{ s}$ ($48.2\text{ CPU-h}$) | **$1.58\text{ s}$ (GPU)** | **$> 4,500\times$ Speedup** | --- | **Verified** |
-| **Model Footprint & Storage** | Size | $14.8\text{ GB}$ (Mesh + Sol) | **$2.1\text{ MB}$ (526k FP32 weights)** | **$> 7,000\times$ Compression** | --- | **Verified** |
+| **Axial Velocity** | $W_z$ | $0.9962$ | $1.72\,\text{m/s}$ | $1.04\,\text{m/s}$ | $1.07\%$ | $5.37\%$ |
+| **Tangential Swirl Velocity** | $V_\theta$ | $0.9895$ | $1.17\,\text{m/s}$ | $0.77\,\text{m/s}$ | $2.23\%$ | $7.87\%$ |
+| **Static Temperature** | $T$ | $0.9871$ | $71.51\,\text{K}$ | $51.62\,\text{K}$ | $3.61\%$ | $4.43\%$ |
+| **Gauge Static Pressure** | $p$ | $0.7955$ | $38.76\,\text{Pa}$ | $38.42\,\text{Pa}$ | $6.41\%$ | $6.89\%$ |
+| **Hydroxyl Radical Fraction** | $X_{\text{OH}}$ | $0.8743$ | $0.81 \times 10^{-3}$ | $0.43 \times 10^{-3}$ | $10.71\%$ | $28.61\%$ |
+| **Liner Wall Heat Flux** | $\|q''_{\text{wall}}\|$ | $0.7650$ | $33.62\,\text{kW/m}^2$ | $24.81\,\text{kW/m}^2$ | $11.43\%$ | $26.65\%$ |
+
+### Global Diagnostics & Baseline Comparison ($\Phi = 0.70$)
+* **CTRZ Reverse-Flow Core:** CFD (Ref. [2]): $z_{\text{start}} = 2.50\,\text{mm}$, $z_{\text{close}} = 101.80\,\text{mm}$ ($W_{z,\min} = -24.17\,\text{m/s}$) | DA-PINN: $W_{z,\min} = -22.88\,\text{m/s}$ at $z = 25.0\,\text{mm}$.
+* **Combustor Pressure Drop ($\Delta P$):** CFD: $1312.2\,\text{Pa}$ | DA-PINN: $1273.4\,\text{Pa}$ ($2.96\%$ error).
+* **Peak Flame Temperature ($T_{\max}$):** CFD: $2426.9\,\text{K}$ | DA-PINN: $2691.2\,\text{K}$ ($10.89\%$ off-rake grid peak).
+* **Linear $\Phi$-Interpolation ($0.55 \leftrightarrow 0.895$):** $2.38\%$ ($W_z$), $5.21\%$ ($V_\theta$), $7.04\%$ ($p$), $4.47\%$ ($T$), $27.25\%$ ($X_{\text{OH}}$).
+* **Matched Data+BC-Only NN (No PDE Loss):** $3.99\%$ ($W_z$), $7.24\%$ ($V_\theta$), $4.83\%$ ($p$), $3.20\%$ ($T$), $27.88\%$ ($X_{\text{OH}}$).
 
 ---
 
@@ -99,8 +93,8 @@ Quantitative verification at the unseen Approach flight condition ($\Phi = 0.700
                                                |
                                                v
        +---------------------------------------------------------------------------------+
-       |     Random Gaussian Fourier Feature Projections: \gamma(x) \in R^{128}           |
-       |     * Resolves high-frequency modes & eliminates coordinate spectral bias       |
+       |     Random Gaussian Fourier Feature Projections: \gamma(x) \in R^{128}          |
+       |     * d = 64 frequency pairs, \sigma = 2.5                                      |
        +---------------------------------------------------------------------------------+
                                                |
                                                v
@@ -115,7 +109,7 @@ Quantitative verification at the unseen Approach flight condition ($\Phi = 0.700
        +-------------------------------+ +-------------------+ +-------------------------+
        | Hydrodynamic Head             | | Thermal Head      | | Chemical Kinetics Head  |
        | * u, v, w, p                  | | * T, q''_wall     | | * Y_H2, Y_O2, Y_H2O     |
-       | * \nu_t = Softplus(a_\nu) >= 0| | * T >= 300 K      | | * X_OH, X_NO >= 0       |
+       | * \nu_t = 1e-3*Softplus(a_\nu)| | * q''_wall direct | | * X_OH >= 0 (X_NO untrn)|
        +-------------------------------+ +-------------------+ +-------------------------+
                         |                      |                      |
                         +----------------------+----------------------+
@@ -127,27 +121,25 @@ Quantitative verification at the unseen Approach flight condition ($\Phi = 0.700
                                                |
                                                v
        +---------------------------------------------------------------------------------+
-       |     5 Continuous Conservation Residuals & Regularization Loss Terms             |
+       |     5 Continuous Conservation Residuals (Plus Data & BC Losses = 7 Terms)       |
        |     1. R_cont   = \nabla \cdot (\rho u) = 0                                     |
-       |     2. R_mom    = (u \cdot \nabla)u + (1/\rho)\nabla p - \nabla \cdot [\tau] = 0|
-       |     3. R_swirl  = \partial p/\partial r - \rho (v_\theta^2 / r) = 0             |
-       |     4. R_energy = \rho(u \cdot \nabla)T - \nabla \cdot [\alpha \nabla T] - Da \omega_T = 0|
-       |     5. R_species= \rho(u \cdot \nabla)Y_k - \nabla \cdot [D \nabla Y_k] - Da \omega_k = 0|
-       |     6. L_recomb = (1/N) \sum |X_OH|^2 (post-flame burnout zone z > 40 mm)       |
+       |     2. R_mom    = \rho(u \cdot \nabla)u + (P_ref/P_0)\nabla p - \nabla\cdot\tau |
+       |     3. R_swirl  = (P_ref/P_0)\partial p/\partial r - \rho (v_\theta^2 / r) = 0  |
+       |     4. R_energy = \rho(u \cdot \nabla)T - \nabla\cdot[\rho \alpha_eff \nabla T] - Da \omega_T|
+       |     5. R_species= \rho(u \cdot \nabla)Y_H2 - \nabla\cdot[\rho D_eff \nabla Y_H2] + Da \omega_T|
        +---------------------------------------------------------------------------------+
                                                |
                                                v
        +---------------------------------------------------------------------------------+
-       |     Dynamic ReLoBRaLo Loss Balancing & Phased Optimization                     |
-       |     * Prevents gradient starvation by stiff Arrhenius & momentum terms          |
-       |     * Stage 1: AdamW (2,000 steps, cosine decay 1e-3 -> 1e-4)                   |
-       |     * Stage 2: Quasi-Newton L-BFGS (1,000 iterations, strong Wolfe line search)  |
+       |     Dynamic 7-Term ReLoBRaLo Loss Balancing & Phased Optimization               |
+       |     * Stage 1: AdamW (1,500 steps, cosine decay 1e-3 -> 1e-5, active ReLoBRaLo) |
+       |     * Stage 2: L-BFGS (250 iterations, frozen weights)                          |
        +---------------------------------------------------------------------------------+
 ```
 
 ### Governing Dimensionless Conservation Laws
 
-All spatial dimensions and field variables are non-dimensionalized by characteristic scales ($L_0 = 85.0\,\text{mm}$, $U_0 = 151.54\,\text{m/s}$, $\rho_0 = 1.18\,\text{kg/m}^3$, $\Delta T_0 = 2080\,\text{K}$, $P_0 = 2.71 \times 10^4\,\text{Pa}$, $\mu_0 = 1.85 \times 10^{-5}\,\text{Pa}\cdot\text{s}$), establishing $Re = 8.2 \times 10^4$, $Pr = 0.71$, $Sc = 0.65$, $Da = 12.8$, $Pr_t = 0.85$, and $Sc_t = 0.70$.
+All quantities are non-dimensionalized by characteristic scales ($L_0 = 85.0\,\text{mm}$, $U_0 = 151.54\,\text{m/s}$, $\rho_0 = 1.18\,\text{kg/m}^3$, $\Delta T_0 = 2080\,\text{K}$, $P_0 = \rho_0 U_0^2 = 2.71 \times 10^4\,\text{Pa}$, $\mu_0 = 1.85 \times 10^{-5}\,\text{Pa}\cdot\text{s}$), establishing $Re = 8.22 \times 10^5$, $Pr = 0.71$, $Sc = 0.65$, $Da = 12.8$, $Pr_t = 0.85$, and $Sc_t = 0.70$.
 
 1. **Mass Conservation (Continuity):**
 
@@ -155,25 +147,25 @@ $$\mathcal{R}_{\text{cont}} \equiv \tilde{\nabla} \cdot (\tilde{\rho} \tilde{u})
 
 2. **Favre-Averaged Navier-Stokes Momentum:**
 
-$$\mathcal{R}_{\text{mom}} \equiv (\tilde{u} \cdot \tilde{\nabla})\tilde{u} + \frac{1}{\tilde{\rho}}\tilde{\nabla}\tilde{p} - \tilde{\nabla} \cdot \left[ \tilde{\nu}_{\text{eff}} \left( \tilde{\nabla}\tilde{u} + (\tilde{\nabla}\tilde{u})^T - \frac{2}{3}(\tilde{\nabla}\cdot\tilde{u})I \right) \right] = 0$$
+$$\mathcal{R}_{\text{mom}} \equiv \tilde{\rho}(\tilde{u} \cdot \tilde{\nabla})\tilde{u} + \frac{P_{\text{ref}}}{P_0}\tilde{\nabla}\tilde{p} - \tilde{\nabla} \cdot \left[ \tilde{\rho}\tilde{\nu}_{\text{eff}} \left( \tilde{\nabla}\tilde{u} + (\tilde{\nabla}\tilde{u})^T - \frac{2}{3}(\tilde{\nabla}\cdot\tilde{u})I \right) \right] = 0$$
 
-3. **Radial Swirl Momentum Balance:**
+3. **Radial Swirl Momentum Balance (Soft Core Prior):**
 
-$$\mathcal{R}_{\text{swirl}} \equiv \frac{\partial \tilde{p}}{\partial \tilde{r}} - \tilde{\rho} \frac{\tilde{v}_\theta^2}{\tilde{r}} = 0, \quad \tilde{r} = \sqrt{\tilde{x}^2 + \tilde{y}^2 + 10^{-8}}$$
+$$\mathcal{R}_{\text{swirl}} \equiv \frac{P_{\text{ref}}}{P_0}\frac{\partial \tilde{p}}{\partial \tilde{r}} - \tilde{\rho} \frac{\tilde{v}_\theta^2}{\tilde{r}} = 0, \quad \tilde{r} = \sqrt{\tilde{x}^2 + \tilde{y}^2 + 10^{-8}}$$
 
 4. **Sensible Thermal Energy Conservation:**
 
-$$\mathcal{R}_{\text{energy}} \equiv \tilde{\rho}(\tilde{u} \cdot \tilde{\nabla})\tilde{T} - \tilde{\nabla} \cdot \left[ \left(\frac{1}{Re Pr} + \frac{\tilde{\nu}_t}{Pr_t}\right)\tilde{\nabla}\tilde{T} \right] - Da \cdot \tilde{\dot{\omega}}_T = 0$$
+$$\mathcal{R}_{\text{energy}} \equiv \tilde{\rho}(\tilde{u} \cdot \tilde{\nabla})\tilde{T} - \tilde{\nabla} \cdot \left[ \tilde{\rho}\left(\frac{1}{Re Pr} + \frac{\tilde{\nu}_t}{Pr_t}\right)\tilde{\nabla}\tilde{T} \right] - Da \cdot \tilde{\dot{\omega}}_T = 0$$
 
-5. **Chemical Species Transport:**
+5. **Fuel ($\text{H}_2$) Species Transport:**
 
-$$\mathcal{R}_{\text{species}} \equiv \tilde{\rho}(\tilde{u} \cdot \tilde{\nabla})Y_k - \tilde{\nabla} \cdot \left[ \left(\frac{1}{Re Sc_k} + \frac{\tilde{\nu}_t}{Sc_t}\right)\tilde{\nabla}Y_k \right] - Da \cdot \tilde{\dot{\omega}}_k = 0$$
+$$\mathcal{R}_{\text{species}} \equiv \tilde{\rho}(\tilde{u} \cdot \tilde{\nabla})Y_{\text{H}_2} - \tilde{\nabla} \cdot \left[ \tilde{\rho}\left(\frac{1}{Re Sc} + \frac{\tilde{\nu}_t}{Sc_t}\right)\tilde{\nabla}Y_{\text{H}_2} \right] + Da \cdot \tilde{\dot{\omega}}_T = 0$$
 
 6. **Ideal Gas State Coupling:**
 
 $$\tilde{\rho}(\tilde{T}) = \frac{1}{1 + \beta \tilde{T}}, \quad \beta = \frac{\Delta T_0}{T_0} = 6.93$$
 
-7. **Dynamic ReLoBRaLo Loss Weighting:**
+7. **Dynamic ReLoBRaLo Loss Weighting ($N_{\text{loss}} = 7$):**
 
 $$\rho_m(t) = \frac{\mathcal{L}_m(t)}{\tau \mathcal{L}_m(t - \Delta t) + \epsilon}, \quad \hat{\lambda}_m(t) = N_{\text{loss}} \cdot \frac{\exp(\rho_m(t) / T_{\text{soft}})}{\sum_k \exp(\rho_k(t) / T_{\text{soft}})}$$
 
@@ -181,42 +173,42 @@ $$\lambda_m(t) = \alpha_{\text{ema}} \lambda_m(t - 1) + (1 - \alpha_{\text{ema}}
 
 ---
 
-## 5. Key Scientific Highlights
+## 5. Key Visual Results
 
-### A. Phased Optimization & Dynamic ReLoBRaLo Loss Balancing
-The two-stage optimization protocol drives multi-objective residual loss down across four orders of magnitude (from $233.3$ to $0.16$). ReLoBRaLo dynamically balances stiff kinetic and momentum gradients, preventing spectral starvation and accelerating convergence.
+### A. Logged Optimization & Dynamic ReLoBRaLo Loss Balancing
+Total logged loss decreases from $199.4$ at step 1 to $0.303$ at step 1,500 (AdamW) and $0.288$ after Stage 2 L-BFGS refinement (250 iterations with frozen weights).
 
 <p align="center">
-  <img src="figures/figure_3_training_convergence_relobralo.png" width="90%" alt="Convergence History and ReLoBRaLo Weights">
+  <img src="figures/figure_3_training_convergence_relobralo.png" width="90%" alt="Logged Convergence History and ReLoBRaLo Weights">
   <br>
-  <em>Figure 2: Optimization dynamics and adaptive loss balancing: (a) Multi-objective composite loss history across AdamW (Phase 1) and Quasi-Newton L-BFGS (Phase 2); (b) ReLoBRaLo adaptive loss weight trajectories dynamically adjusting PDE residuals.</em>
+  <em>Logged optimization convergence and ReLoBRaLo weight trajectories across Stage 1 (AdamW, steps 1–1,500) and Stage 2 (L-BFGS, steps 1,501–1,750).</em>
 </p>
 
-### B. Blind Holdout Hydrodynamic Traverses & Parity Correlation
-Across all seven transverse rakes ($z = 5\text{--}80\text{ mm}$), the surrogate resolves the high-momentum annular jet ($+111.51\text{ m/s}$) and central reverse flow ($-19.90\text{ m/s}$), achieving an overall $R^2 = 0.9523$ on the 100% blind Approach condition ($\Phi = 0.70$).
+### B. Blind Holdout Axial Velocity Traverses ($\Phi = 0.70$)
+Compares ANSYS Fluent CFD, DA-PINN, and the matched Data+BC-only NN at $z = 5, 15, 25,$ and $80\,\text{mm}$ ($R^2 = 0.9962$, $\text{Rel. } L_2 = 5.37\%$ across all 1,218 interior coordinates).
 
 <p align="center">
-  <img src="figures/figure_4_axial_velocity_profiles.png" width="90%" alt="Axial Velocity Profiles and Parity">
+  <img src="figures/figure_4_axial_velocity_profiles.png" width="90%" alt="Axial Velocity Profiles">
   <br>
-  <em>Figure 3: Transverse radial profiles of axial velocity $W_z(r)$ across all seven measurement stations and overall parity scatter on the blind holdout condition ($\Phi = 0.70$).</em>
+  <em>Radial profiles of axial velocity $W_z(r)$ at $z = 5, 15, 25,$ and $80\,\text{mm}$ for the blind holdout ($\Phi = 0.70$).</em>
 </p>
 
-### C. Aerodynamic Flame Stabilization (CTRZ) & Flashback Immunity
-Centerline velocity tracking resolves the forward stagnation point ($z_{\text{stag}} = 4.50\text{ mm}$ vs. $4.20\text{ mm}$ CFD, error $< 0.35\% D$). Thermal recirculation brings $2290\text{ K}$ gases upstream to continuously anchor the flame, while near-nozzle flashback margins remain strictly above unity ($M_{\text{flash}} = 4.65 > 1.0$) across the entire operating range.
+### C. Centerline CTRZ, Baseline Benchmark, & Velocity Ratio
+Evaluates the full $z \in [0, 110]\,\text{mm}$ centerline ($W_{z,\min} = -22.88\,\text{m/s}$ at $z = 25.0\,\text{mm}$), compares DA-PINN against Data+BC-only NN and linear $\Phi$-interpolation, and plots $|U|/S_{\text{T}}$ at $z = 5\,\text{mm}$ ($S_{\text{T}} \approx 1.69\,\text{m/s}$, $g_c \approx 4.34 \times 10^3\,\text{s}^{-1}$).
 
 <p align="center">
-  <img src="figures/figure_9_crz_and_flashback.png" width="90%" alt="CRZ Recirculation and Flashback Margin">
+  <img src="figures/figure_9_crz_and_flashback.png" width="90%" alt="Centerline CTRZ, Baseline Comparison, and Velocity Ratio">
   <br>
-  <em>Figure 4: Aerodynamic flame stabilization and flashback safety margin verification at $\Phi = 0.70$: (a) centerline axial velocity $W_z(r=0, z)$ tracking forward stagnation point; (b) centerline temperature recirculation profile $T(r=0, z)$; and (c) axial boundary layer flashback margin index $[U_{\text{local}}/S_{\text{T}}]$.</em>
+  <em>Flow stabilization, baseline benchmark, and radial velocity ratio $|U|/S_{\text{T}}$ at $\Phi = 0.70$.</em>
 </p>
 
-### D. Multi-Throttle Operability, Speedup & Storage Compression
-The neural model continuously generalizes across the full flight envelope ($\Phi \in [0.55, 1.00]$), tracking peak flame temperature and aerodynamic pressure drops. It achieves a $> 4,500\times$ inference wall-time speedup and $> 7,000\times$ storage compression compared to high-fidelity finite-volume CFD.
+### D. Multi-Throttle Operability Scaling ($\Phi \in [0.55, 1.00]$)
+Tracks peak flame temperature $T_{\max}(\Phi)$ and plane-averaged combustor pressure drop $\Delta P(\Phi)$ across all four operating conditions, highlighting the strictly blind holdout ($\Phi = 0.70$, green square marker).
 
 <p align="center">
-  <img src="figures/figure_10_scaling_and_computational_speedup.png" width="90%" alt="Multi-Throttle Scaling, Speedup and Compression">
+  <img src="figures/figure_10_scaling_and_computational_speedup.png" width="90%" alt="Multi-Throttle Scaling">
   <br>
-  <em>Figure 5: Multi-throttle operability scaling and computational acceleration benchmark across the flight envelope: (a) aerothermodynamic scaling of $T_{\text{max}}(\Phi)$ and $\Delta P(\Phi)$; (b) computational latency comparison ($> 4,500\times$ speedup); and (c) resource storage compression ($> 7,000\times$ reduction from $14.8\text{ GB}$ to $2.1\text{ MB}$).</em>
+  <em>Multi-throttle operability scaling across $\Phi \in [0.55, 1.00]$ including the blind holdout ($\Phi = 0.70$, green square).</em>
 </p>
 
 ---
@@ -225,36 +217,42 @@ The neural model continuously generalizes across the full flight envelope ($\Phi
 
 ```text
 .
-├── .gitignore                          # Clean filter for python cache, binaries & environment
+├── .gitignore                          # Clean filter for python cache, binaries & local folders
 ├── LICENSE                             # Open-source MIT License
 ├── README.md                           # Master repository documentation
 ├── requirements.txt                    # Minimal scientific & deep learning dependencies
 │
 ├── src/                                # Core Neural Network, PDE & Evaluation Modules
-│   ├── config.py                       # Physical scales, dimensionless constants & hyperparameters
+│   ├── config.py                       # Physical scales, strict holdout split & hyperparameters
 │   ├── network.py                      # Gaussian Fourier projection, ResNet trunk & decoupled heads
-│   ├── physics_loss.py                 # Navier-Stokes Favre momentum, continuity, swirl & kinetics
+│   ├── physics_loss.py                 # Stress-divergence Navier-Stokes, swirl, energy & H2 PDEs
 │   ├── relobralo.py                    # Relative Loss Balancing with Random Lookback controller
-│   ├── collocation_sampler.py          # 4D Latin Hypercube Sampling & RAR adaptive allocation
-│   ├── data_loader.py                  # Multi-throttle CFD benchmark data ingestion engine
-│   ├── train.py                        # Two-stage AdamW + Quasi-Newton L-BFGS master training loop
-│   ├── evaluate.py                     # Statistical holdout verification & quantitative metric auditor
-│   └── generate_figures.py             # Publication figure generator (600 DPI PNG & Vector PDF)
+│   ├── collocation_sampler.py          # 4D Latin Hypercube Sampling & boundary sampling
+│   ├── data_loader.py                  # Multi-throttle CFD ingestion with leakage assertions
+│   ├── train.py                        # Two-stage AdamW + L-BFGS training (DA-PINN & Data-Only)
+│   ├── evaluate.py                     # Blind holdout, PDE RMS, & interpolation benchmark auditor
+│   ├── generate_figures_synced.py      # Synced figure generator (Figs. 3-10 from real logs/CSVs)
+│   └── plot_figure1_clean.py           # Clean Fig. 1 domain & CTRZ/CORZ topology schematic
 │
 ├── models/                             # Trained Neural Surrogate Checkpoints
-│   ├── best_multi_physics_model.pt     # 2.1 MB FP32 parameter checkpoint (526,380 weights)
-│   └── final_multi_physics_model.pt    # Final convergence checkpoint
+│   ├── best_multi_physics_model.pt     # 2.1 MB FP32 DA-PINN checkpoint (526,380 weights)
+│   ├── final_multi_physics_model.pt    # Final DA-PINN checkpoint
+│   ├── data_only_model.pt              # Matched Data+BC-only control checkpoint
+│   └── final_data_only_model.pt        # Final Data+BC-only checkpoint
 │
-├── data/                               # Numerical Benchmark & Holdout Extraction Datasets
+├── data/                               # Logged Training, Split Manifest & Holdout Outputs
+│   ├── split_manifest.json             # Exact 80/20 train/test indices & holdout exclusion record
+│   ├── multi_physics_training_history.json
+│   ├── data_only_training_history.json
+│   ├── phi070_multi_physics_audit_report.json
 │   ├── phi070_multi_physics_blind_predictions.csv
 │   ├── phi070_wall_heat_flux_predictions.csv
-│   ├── phi082_blind_predictions.csv
-│   └── audit_report.json
+│   └── phi070_centerline_profile.csv
 │
 ├── references/                         # Bibliography Database
 │   └── references.bib
 │
-└── figures/                            # Master Publication Figures (600 DPI PNG & Vector PDF)
+└── figures/                            # Master Publication Figures (300 DPI PNG & Vector PDF)
     ├── figure_1_architecture_and_domain.png / .pdf
     ├── figure_2_neural_architecture.png / .pdf
     ├── figure_3_training_convergence_relobralo.png / .pdf
@@ -272,27 +270,22 @@ The neural model continuously generalizes across the full flight envelope ($\Phi
 ## 7. Quick Start & Reproduction Guide
 
 ### Prerequisites
-* Python 3.10+
-* PyTorch 2.1+ with CUDA acceleration (NVIDIA GPU with $\ge 4\text{ GB}$ VRAM recommended)
+* Python 3.11+
+* PyTorch 2.12+ (CPU or CUDA)
 
 ### 1. Environment Setup
 ```bash
-# Clone the repository
 git clone https://github.com/Prashantsk45/PINN_NEW.git
 cd PINN_NEW
-
-# Install minimal scientific dependencies
 pip install -r requirements.txt
 ```
 
-### 2. Running Fast Inference with Pretrained Weights
-Evaluate the trained 6-block surrogate on arbitrary $(x, y, z, \Phi)$ coordinates in milliseconds:
+### 2. Running Inference with Pretrained Weights
 ```python
 import torch
 from src.network import MultiPhysicsFourierResPINN
 from src.config import Scaler
 
-# Load scaler and instantiate model
 scaler = Scaler()
 model = MultiPhysicsFourierResPINN(fourier_dim=128, hidden_dim=192, num_blocks=6)
 checkpoint = torch.load("models/best_multi_physics_model.pt", map_location="cpu")
@@ -303,31 +296,25 @@ model.eval()
 input_tensor = scaler.transform(torch.tensor([[0.0, 0.0, 25.0, 0.70]]))
 with torch.no_grad():
     predictions = model(input_tensor)
-    # Output includes: u, v, w, p, T, nu_t, Y_H2, Y_O2, Y_H2O, X_OH, X_NO, q_wall
     print("Predicted static temperature:", predictions["T"].item(), "K")
 ```
 
-### 3. Executing Full Model Training
-Train the DA-PINN surrogate from scratch using the two-stage phased protocol:
+### 3. Executing Full Training, Holdout Audit, & Figure Generation
 ```bash
-# Phase 1 (AdamW 2,000 steps) + Phase 2 (L-BFGS 1,000 iterations)
+# Train both DA-PINN and matched Data+BC-only control (1,500 AdamW + 250 L-BFGS)
 python src/train.py
-```
 
-### 4. Auditing Multi-Physics Metrics & Generating 600 DPI Figures
-```bash
-# Evaluate statistical holdout metrics across all 7 rakes & liner wall
+# Run blind holdout audit (Phi = 0.70), PDE RMS check, and linear interpolation baseline
 python src/evaluate.py
 
-# Re-generate all 10 master publication figures in vector PDF and 600 DPI PNG
-python src/generate_figures.py
+# Regenerate Fig. 1 and Figs. 3-10 directly from logged JSON/CSV outputs
+python src/plot_figure1_clean.py
+python src/generate_figures_synced.py
 ```
 
 ---
 
 ## 8. Citation
-
-If you use this codebase, neural surrogate weights, or numerical benchmark datasets in your research, please cite our preprint and manuscript:
 
 ```bibtex
 @article{kamble2026pinncombustor,

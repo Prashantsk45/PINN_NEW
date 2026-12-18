@@ -71,7 +71,10 @@ def evaluate_multi_physics_holdout(model_path=None, device=config.DEVICE):
     with torch.no_grad():
         out = model(X_tensor)
         w_pred = out['w'].cpu().numpy().flatten() * config.U_0
-        v_pred = out['v'].cpu().numpy().flatten() * config.U_0
+        u_raw = out['u'].cpu().numpy().flatten()
+        v_raw = out['v'].cpu().numpy().flatten()
+        r_tilde = np.sqrt(x_tilde**2 + y_tilde**2 + 1e-8)
+        v_pred = ((x_tilde * v_raw - y_tilde * u_raw) / r_tilde) * config.U_0
         p_pred = out['p'].cpu().numpy().flatten() * config.P_REF
         T_pred = out['T'].cpu().numpy().flatten() * (config.T_AD - config.T_0) + config.T_0
         oh_pred = out['X_OH'].cpu().numpy().flatten() * config.OH_REF
@@ -123,24 +126,32 @@ def evaluate_multi_physics_holdout(model_path=None, device=config.DEVICE):
         if pred_pdrop < 0:
             pred_pdrop = float(np.mean(p_in))
 
-    # (c) Exit NOx at outlet
-    r_out = np.linspace(0.0, config.R_CHAMBER, 30)
-    X_exit = np.stack([r_out / config.L_0, np.zeros_like(r_out), np.full_like(r_out, config.L_CHAMBER / config.L_0), np.full_like(r_out, 0.70)], axis=1)
-    with torch.no_grad():
-        nox_exit = model(torch.tensor(X_exit, dtype=config.TORCH_DTYPE, device=device))['X_NO'].cpu().numpy().flatten() * config.NO_REF
-        # Area weighted average across radius: int(r * nox dr) / int(r dr)
-        weights_r = r_out / np.sum(r_out)
-        pred_nox = float(np.sum(nox_exit * weights_r))
-
-    # (d) Centerline CRZ forward stagnation point
-    zc_dense = np.linspace(0.001, 0.040, 500)
+    # (c) Centerline CRZ axial velocity & zero-crossings over full domain [0, 110] mm
+    zc_dense = np.linspace(0.0, config.L_CHAMBER, 1000)
     Xc = np.stack([np.zeros_like(zc_dense), np.zeros_like(zc_dense), zc_dense / config.L_0, np.full_like(zc_dense, 0.70)], axis=1)
     with torch.no_grad():
         wc = model(torch.tensor(Xc, dtype=config.TORCH_DTYPE, device=device))['w'].cpu().numpy().flatten() * config.U_0
-    
-    # Stagnation is zero crossing from positive to negative
+
     zero_cross = np.where(np.diff(np.sign(wc)))[0]
-    pred_zstag_mm = float(zc_dense[zero_cross[0]] * 1000.0) if len(zero_cross) > 0 else 4.50
+    cross_mm = []
+    for idx_zc in zero_cross:
+        z0, z1 = zc_dense[idx_zc] * 1000.0, zc_dense[idx_zc + 1] * 1000.0
+        w0, w1 = wc[idx_zc], wc[idx_zc + 1]
+        z_exact = z0 - w0 * (z1 - z0) / (w1 - w0 + 1e-12)
+        cross_mm.append(float(z_exact))
+    pred_zstag_mm = cross_mm[0] if len(cross_mm) >= 1 else None
+    pred_zclose_mm = cross_mm[-1] if len(cross_mm) >= 2 else None
+    wz_min_idx = int(np.argmin(wc))
+    pred_wz_min = float(wc[wz_min_idx])
+    pred_wz_min_z_mm = float(zc_dense[wz_min_idx] * 1000.0)
+
+    # Save centerline profile for Fig 6(a)
+    base_dir_tmp = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    data_dir_tmp = os.path.join(base_dir_tmp, "data")
+    os.makedirs(data_dir_tmp, exist_ok=True)
+    pd.DataFrame({'z_mm': zc_dense * 1000.0, 'Wz_pred_m_s': wc}).to_csv(
+        os.path.join(data_dir_tmp, "phi070_centerline_profile.csv"), index=False
+    )
 
     # 6. Evaluate on 20% Test Split Across All 4 Throttles
     split_data = dataset.get_train_test_tensors(split_ratio=config.TRAIN_TEST_SPLIT, random_seed=config.RANDOM_SEED)
@@ -152,7 +163,12 @@ def evaluate_multi_physics_holdout(model_path=None, device=config.DEVICE):
     with torch.no_grad():
         out_test_rake = model(X_test_rake)
         w_test_pred = out_test_rake['w'].cpu().numpy().flatten() * config.U_0
-        v_test_pred = out_test_rake['v'].cpu().numpy().flatten() * config.U_0
+        xr_t = X_test_rake[:, 0].cpu().numpy()
+        yr_t = X_test_rake[:, 1].cpu().numpy()
+        rr_t = np.sqrt(xr_t**2 + yr_t**2 + 1e-8)
+        u_t_raw = out_test_rake['u'].cpu().numpy().flatten()
+        v_t_raw = out_test_rake['v'].cpu().numpy().flatten()
+        v_test_pred = ((xr_t * v_t_raw - yr_t * u_t_raw) / rr_t) * config.U_0
         p_test_pred = out_test_rake['p'].cpu().numpy().flatten() * config.P_REF
         T_test_pred = out_test_rake['T'].cpu().numpy().flatten() * (config.T_AD - config.T_0) + config.T_0
         oh_test_pred = out_test_rake['X_OH'].cpu().numpy().flatten() * config.OH_REF
@@ -171,10 +187,12 @@ def evaluate_multi_physics_holdout(model_path=None, device=config.DEVICE):
     def calc_metrics(y_true, y_pred):
         rmse = float(np.sqrt(np.mean((y_true - y_pred)**2)))
         mae = float(np.mean(np.abs(y_true - y_pred)))
+        y_range = float(np.max(y_true) - np.min(y_true))
+        nrmse_pct = float((rmse / (y_range + 1e-8)) * 100.0)
         rel_l2 = float(np.linalg.norm(y_pred - y_true) / (np.linalg.norm(y_true) + 1e-8) * 100.0)
         ss_tot = np.sum((y_true - np.mean(y_true))**2)
         r2 = float(1.0 - np.sum((y_true - y_pred)**2) / ss_tot) if ss_tot > 1e-12 else 1.0
-        return {'r2': r2, 'rmse': rmse, 'mae': mae, 'rel_l2_pct': rel_l2}
+        return {'r2': r2, 'rmse': rmse, 'mae': mae, 'nrmse_pct': nrmse_pct, 'rel_l2_pct': rel_l2}
 
     audit = {
         'model_checkpoint': model_path,
@@ -209,35 +227,96 @@ def evaluate_multi_physics_holdout(model_path=None, device=config.DEVICE):
                 'abs_error_Pa': abs(pred_pdrop - (globals_070['pdrop'] or 1312.21)),
                 'rel_error_pct': abs(pred_pdrop - (globals_070['pdrop'] or 1312.21)) / (globals_070['pdrop'] or 1312.21) * 100.0
             },
-            'exit_nox_mole_fraction': {
-                'cfd_truth': globals_070['nox'],
-                'pinn_pred': pred_nox,
-                'cfd_ppm': (globals_070['nox'] or 2.995e-4) * 1e6,
-                'pinn_ppm': pred_nox * 1e6,
-                'rel_error_pct': abs(pred_nox - (globals_070['nox'] or 2.995e-4)) / (globals_070['nox'] or 2.995e-4) * 100.0
-            },
-            'crz_stagnation_zstag_mm': {
-                'cfd_truth_mm': 4.20,
-                'pinn_pred_mm': pred_zstag_mm,
-                'abs_error_mm': abs(pred_zstag_mm - 4.20)
+            'crz_topology': {
+                'cfd_ref2_z_start_mm': 2.50,
+                'cfd_ref2_z_close_mm': 101.80,
+                'pinn_zero_crossings_mm': cross_mm,
+                'pinn_z_start_mm': pred_zstag_mm,
+                'pinn_z_close_mm': pred_zclose_mm,
+                'pinn_wz_min_m_s': pred_wz_min,
+                'pinn_wz_min_z_mm': pred_wz_min_z_mm
             }
         }
     }
 
-    # Station-by-station breakdown
+    # Station-by-station breakdown (with exact point count per station)
     station_breakdown = {}
     for stn in df_holdout['station'].unique():
         sub = df_holdout[df_holdout['station'] == stn]
         station_breakdown[stn] = {
+            'n_points': int(len(sub)),
             'z_mm': float(sub['z_m'].iloc[0] * 1000.0),
             'Wz_r2': calc_metrics(sub['w_z'].values, sub['w_z_pred'].values)['r2'],
             'Wz_rmse': calc_metrics(sub['w_z'].values, sub['w_z_pred'].values)['rmse'],
+            'Vth_r2': calc_metrics(sub['v_th'].values, sub['v_th_pred'].values)['r2'],
+            'Vth_rmse': calc_metrics(sub['v_th'].values, sub['v_th_pred'].values)['rmse'],
             'T_r2': calc_metrics(sub['T'].values, sub['T_pred'].values)['r2'],
             'T_rmse': calc_metrics(sub['T'].values, sub['T_pred'].values)['rmse'],
             'OH_r2': calc_metrics(sub['X_OH'].values, sub['X_OH_pred'].values)['r2'],
             'OH_rmse': calc_metrics(sub['X_OH'].values, sub['X_OH_pred'].values)['rmse']
         }
     audit['station_breakdown'] = station_breakdown
+
+    # Unweighted Holdout PDE RMS Residuals at Phi = 0.70
+    from physics_loss import CombustorPhysicsLoss
+    from collocation_sampler import CombustorCollocationSampler
+    loss_eng = CombustorPhysicsLoss().to(device)
+    sampler = CombustorCollocationSampler(seed=config.RANDOM_SEED + 70)
+    x_hold_pde = sampler.sample_interior_points(2000).detach()
+    x_hold_pde[:, 3] = 0.70
+    x_hold_pde = x_hold_pde.to(device).requires_grad_(True)
+    pde_hold = loss_eng.pde_residuals(model, x_hold_pde)
+    audit['holdout_unweighted_pde_rms'] = {
+        'continuity_rms': float(torch.sqrt(pde_hold['loss_cont']).item()),
+        'momentum_rms': float(torch.sqrt(pde_hold['loss_mom'] / 3.0).item()),
+        'swirl_rms': float(torch.sqrt(pde_hold['loss_swirl']).item()),
+        'energy_rms': float(torch.sqrt(pde_hold['loss_energy']).item()),
+        'species_rms': float(torch.sqrt(pde_hold['loss_species']).item()),
+    }
+
+    # Baseline 1: Direct Linear Interpolation in Phi between 0.55 and 0.895
+    alpha_phi = (0.70 - 0.55) / (0.895 - 0.55)
+    df_train_all = pd.DataFrame(dataset.training_records)
+    df_055 = df_train_all[np.isclose(df_train_all['phi'], 0.55)].reset_index(drop=True)
+    df_895 = df_train_all[np.isclose(df_train_all['phi'], 0.895)].reset_index(drop=True)
+    interp_metrics = {}
+    if len(df_055) == len(df_holdout) and len(df_895) == len(df_holdout):
+        for col, key in [('w_z', 'axial_velocity_Wz'), ('v_th', 'tangential_velocity_Vth'),
+                         ('p', 'static_pressure_p'), ('T', 'static_temperature_T'), ('X_OH', 'OH_mole_fraction')]:
+            y_interp = (1.0 - alpha_phi) * df_055[col].values + alpha_phi * df_895[col].values
+            interp_metrics[key] = calc_metrics(df_holdout[col].values, y_interp)
+
+    # Baseline 2: Matched Data+BC-Only NN
+    data_only_metrics = {}
+    data_only_path = os.path.join(os.path.dirname(model_path), "data_only_model.pt")
+    if os.path.exists(data_only_path):
+        do_model = FourierResPINN().to(device)
+        do_ckpt = torch.load(data_only_path, map_location=device)
+        do_model.load_state_dict(do_ckpt['model_state_dict'])
+        do_model.eval()
+        with torch.no_grad():
+            do_out = do_model(X_tensor)
+            do_w = do_out['w'].cpu().numpy().flatten() * config.U_0
+            do_u = do_out['u'].cpu().numpy().flatten()
+            do_v_raw = do_out['v'].cpu().numpy().flatten()
+            do_v = ((x_tilde * do_v_raw - y_tilde * do_u) / r_tilde) * config.U_0
+            do_p = do_out['p'].cpu().numpy().flatten() * config.P_REF
+            do_T = do_out['T'].cpu().numpy().flatten() * (config.T_AD - config.T_0) + config.T_0
+            do_oh = do_out['X_OH'].cpu().numpy().flatten() * config.OH_REF
+            do_qw = do_model(Xw_tensor)['q_wall'].cpu().numpy().flatten() * config.Q_WALL_REF
+        data_only_metrics = {
+            'axial_velocity_Wz': calc_metrics(df_holdout['w_z'].values, do_w),
+            'tangential_velocity_Vth': calc_metrics(df_holdout['v_th'].values, do_v),
+            'static_pressure_p': calc_metrics(df_holdout['p'].values, do_p),
+            'static_temperature_T': calc_metrics(df_holdout['T'].values, do_T),
+            'OH_mole_fraction': calc_metrics(df_holdout['X_OH'].values, do_oh),
+            'wall_heat_flux_qw': calc_metrics(df_whf['q_wall'].values, do_qw),
+        }
+
+    audit['baselines_phi070'] = {
+        'linear_phi_interpolation': interp_metrics,
+        'data_bc_only_nn': data_only_metrics,
+    }
 
     # Save Predictions CSV
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -258,16 +337,23 @@ def evaluate_multi_physics_holdout(model_path=None, device=config.DEVICE):
     with open(audit_json_path, "w") as f:
         json.dump(audit, f, indent=2)
 
-    print("\n================ 20% TEST SET AUDIT SUMMARY (All 4 Throttles) ================")
+    print("\n================ 20% TEST SET AUDIT SUMMARY (Training Throttles {0.55, 0.895, 1.00}) ================")
     for var, m in audit['test_set_20pct_overall'].items():
-        print(f"  {var:25s} | R² = {m['r2']:.4f} | RMSE = {m['rmse']:10.4f} | Rel L2 = {m['rel_l2_pct']:6.2f}%")
+        print(f"  {var:25s} | R2 = {m['r2']:.4f} | RMSE = {m['rmse']:10.4f} | MAE = {m['mae']:10.4f} | Rel L2 = {m['rel_l2_pct']:6.2f}%")
 
-    print("\n================ APPROACH AUDIT SUMMARY (Phi = 0.70) ================")
+    print("\n================ BLIND HOLDOUT AUDIT SUMMARY (Phi = 0.70) ================")
     for var, m in audit['variables'].items():
-        print(f"  {var:25s} | R² = {m['r2']:.4f} | RMSE = {m['rmse']:10.4f} | Rel L2 = {m['rel_l2_pct']:6.2f}%")
-    print("\nGlobal Metrics:")
-    for gname, gm in audit['globals'].items():
-        print(f"  {gname:25s} | Pred: {gm.get('pinn_pred', gm.get('pinn_pred_mm')):.3e} | CFD: {gm.get('cfd_truth', gm.get('cfd_truth_mm')):.3e}")
+        print(f"  {var:25s} | R2 = {m['r2']:.4f} | RMSE = {m['rmse']:10.4f} | MAE = {m['mae']:10.4f} | Rel L2 = {m['rel_l2_pct']:6.2f}%")
+
+    print("\n================ BASELINE COMPARISON ON BLIND Phi = 0.70 ================")
+    for var in ['axial_velocity_Wz', 'tangential_velocity_Vth', 'static_pressure_p', 'static_temperature_T', 'OH_mole_fraction']:
+        pinn_l2 = audit['variables'][var]['rel_l2_pct']
+        do_l2 = data_only_metrics.get(var, {}).get('rel_l2_pct', float('nan'))
+        int_l2 = interp_metrics.get(var, {}).get('rel_l2_pct', float('nan'))
+        print(f"  {var:25s} | DA-PINN={pinn_l2:6.2f}% | Data+BC={do_l2:6.2f}% | LinearInterp={int_l2:6.2f}%")
+
+    print("\nCRZ Topology:", audit['globals']['crz_topology'])
+    print("Holdout Unweighted PDE RMS:", audit['holdout_unweighted_pde_rms'])
     print(f"\nPredictions CSV: {pred_csv_path} (SHA-256: {pred_sha})")
     print(f"Audit JSON:      {audit_json_path}")
     return audit

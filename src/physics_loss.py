@@ -44,6 +44,7 @@ class CombustorPhysicsLoss(nn.Module):
         self.da = config.DA
         self.pr_t = config.PR_T
         self.sc_t = config.SC_T
+        self.p_scale = config.P_REF / config.P_0  # Converts P_REF-normalized p to P_0 = rho_0*U_0^2 scale
         self.t_ratio = (config.T_AD - config.T_0) / config.T_0  # ~ 6.93
 
     def compute_density(self, T_tilde):
@@ -54,13 +55,13 @@ class CombustorPhysicsLoss(nn.Module):
 
     def compute_reaction_rate(self, T_tilde, Y_H2, Y_O2):
         """
-        Dimensionless Arrhenius reaction rate for 2 H2 + O2 -> 2 H2O:
-        omega_dot = Da * Y_H2^2 * Y_O2 * exp(-Ta / T)
+        Dimensionless single-step Arrhenius reaction rate for 2 H2 + O2 -> 2 H2O:
+        omega_dot = Da * Y_H2^2 * Y_O2 * exp(-T_a / T_dim)
         """
         T_dim = config.T_0 + (config.T_AD - config.T_0) * torch.clamp(T_tilde, min=0.05, max=1.2)
         T_a = 8000.0
         arrhenius = torch.exp(-T_a / T_dim)
-        rate = self.da * (Y_H2 ** 2) * Y_O2 * arrhenius * 1e4
+        rate = self.da * (Y_H2 ** 2) * Y_O2 * arrhenius
         return rate
 
     def pde_residuals(self, model, x_pde):
@@ -114,38 +115,43 @@ class CombustorPhysicsLoss(nn.Module):
         div_u = du_dx + dv_dy + dw_dz
         res_cont = rho * div_u + (u * grad_rho[:, 0:1] + v * grad_rho[:, 1:2] + w * grad_rho[:, 2:3])
         
-        # 2. Laplacians of velocity
-        d2u_dx2 = compute_gradient(du_dx, x_pde)[:, 0:1]
-        d2u_dy2 = compute_gradient(du_dy, x_pde)[:, 1:2]
-        d2u_dz2 = compute_gradient(du_dz, x_pde)[:, 2:3]
-        lap_u = d2u_dx2 + d2u_dy2 + d2u_dz2
-        
-        d2v_dx2 = compute_gradient(dv_dx, x_pde)[:, 0:1]
-        d2v_dy2 = compute_gradient(dv_dy, x_pde)[:, 1:2]
-        d2v_dz2 = compute_gradient(dv_dz, x_pde)[:, 2:3]
-        lap_v = d2v_dx2 + d2v_dy2 + d2v_dz2
-        
-        d2w_dx2 = compute_gradient(dw_dx, x_pde)[:, 0:1]
-        d2w_dy2 = compute_gradient(dw_dy, x_pde)[:, 1:2]
-        d2w_dz2 = compute_gradient(dw_dz, x_pde)[:, 2:3]
-        lap_w = d2w_dx2 + d2w_dy2 + d2w_dz2
-        
-        # Pressure gradients
-        grad_p = compute_gradient(p, x_pde)
+        # 2. Variable-Coefficient Stress Divergence Momentum Residuals
+        # nu_eff = 1/Re + nu_t (exact dimensionless effective kinematic viscosity)
+        nu_eff = (1.0 / self.re) + nu_t
+        mu_eff = rho * nu_eff
+        two_thirds_div = (2.0 / 3.0) * div_u
+
+        tau_xx = mu_eff * (2.0 * du_dx - two_thirds_div)
+        tau_yy = mu_eff * (2.0 * dv_dy - two_thirds_div)
+        tau_zz = mu_eff * (2.0 * dw_dz - two_thirds_div)
+        tau_xy = mu_eff * (du_dy + dv_dx)
+        tau_xz = mu_eff * (du_dz + dw_dx)
+        tau_yz = mu_eff * (dv_dz + dw_dy)
+
+        div_tau_x = (compute_gradient(tau_xx, x_pde)[:, 0:1] +
+                     compute_gradient(tau_xy, x_pde)[:, 1:2] +
+                     compute_gradient(tau_xz, x_pde)[:, 2:3])
+        div_tau_y = (compute_gradient(tau_xy, x_pde)[:, 0:1] +
+                     compute_gradient(tau_yy, x_pde)[:, 1:2] +
+                     compute_gradient(tau_yz, x_pde)[:, 2:3])
+        div_tau_z = (compute_gradient(tau_xz, x_pde)[:, 0:1] +
+                     compute_gradient(tau_yz, x_pde)[:, 1:2] +
+                     compute_gradient(tau_zz, x_pde)[:, 2:3])
+
+        # Pressure gradients (scaled by P_REF / P_0 for exact dimensional consistency)
+        grad_p = compute_gradient(p, x_pde) * self.p_scale
         dp_dx = grad_p[:, 0:1]
         dp_dy = grad_p[:, 1:2]
         dp_dz = grad_p[:, 2:3]
-        
-        diff_mom = (1.0 + nu_t) / (self.re / 1000.0)
-        
+
         # Convection terms
         conv_u = u * du_dx + v * du_dy + w * du_dz
         conv_v = u * dv_dx + v * dv_dy + w * dv_dz
         conv_w = u * dw_dx + v * dw_dy + w * dw_dz
-        
-        res_mom_x = rho * conv_u + dp_dx - diff_mom * lap_u
-        res_mom_y = rho * conv_v + dp_dy - diff_mom * lap_v
-        res_mom_z = rho * conv_w + dp_dz - diff_mom * lap_w
+
+        res_mom_x = rho * conv_u + dp_dx - div_tau_x
+        res_mom_y = rho * conv_v + dp_dy - div_tau_y
+        res_mom_z = rho * conv_w + dp_dz - div_tau_z
         
         # 3. Radial Swirl Centrifugal Equilibrium: dp/dr = rho * V_theta^2 / r
         eps_r = 1e-4
@@ -155,36 +161,36 @@ class CombustorPhysicsLoss(nn.Module):
         centrifugal_force = rho * (v_theta ** 2) / r_coord
         res_swirl = dp_dr - centrifugal_force
         
-        # 4. Energy Residual
+        # 4. Energy Residual: div(rho * alpha_eff * grad(T))
         grad_T = compute_gradient(T, x_pde)
         dT_dx = grad_T[:, 0:1]
         dT_dy = grad_T[:, 1:2]
         dT_dz = grad_T[:, 2:3]
-        
-        d2T_dx2 = compute_gradient(dT_dx, x_pde)[:, 0:1]
-        d2T_dy2 = compute_gradient(dT_dy, x_pde)[:, 1:2]
-        d2T_dz2 = compute_gradient(dT_dz, x_pde)[:, 2:3]
-        lap_T = d2T_dx2 + d2T_dy2 + d2T_dz2
-        
+
+        alpha_eff = (1.0 / (self.re * self.pr)) + (nu_t / self.pr_t)
+        k_eff = rho * alpha_eff
+        div_q_T = (compute_gradient(k_eff * dT_dx, x_pde)[:, 0:1] +
+                   compute_gradient(k_eff * dT_dy, x_pde)[:, 1:2] +
+                   compute_gradient(k_eff * dT_dz, x_pde)[:, 2:3])
+
         conv_T = u * dT_dx + v * dT_dy + w * dT_dz
-        diff_energy = (1.0 + nu_t / self.pr_t) / (self.re * self.pr / 1000.0)
         q_chem = self.compute_reaction_rate(T, Y_H2, Y_O2)
-        res_energy = rho * conv_T - diff_energy * lap_T - q_chem
-        
-        # 5. Species Residual (H2 consumption)
+        res_energy = rho * conv_T - div_q_T - q_chem
+
+        # 5. Species Residual (H2 consumption): div(rho * D_eff * grad(Y_H2))
         grad_H2 = compute_gradient(Y_H2, x_pde)
         dH2_dx = grad_H2[:, 0:1]
         dH2_dy = grad_H2[:, 1:2]
         dH2_dz = grad_H2[:, 2:3]
-        
-        d2H2_dx2 = compute_gradient(dH2_dx, x_pde)[:, 0:1]
-        d2H2_dy2 = compute_gradient(dH2_dy, x_pde)[:, 1:2]
-        d2H2_dz2 = compute_gradient(dH2_dz, x_pde)[:, 2:3]
-        lap_H2 = d2H2_dx2 + d2H2_dy2 + d2H2_dz2
-        
+
+        d_eff = (1.0 / (self.re * self.sc)) + (nu_t / self.sc_t)
+        rho_d_eff = rho * d_eff
+        div_j_H2 = (compute_gradient(rho_d_eff * dH2_dx, x_pde)[:, 0:1] +
+                    compute_gradient(rho_d_eff * dH2_dy, x_pde)[:, 1:2] +
+                    compute_gradient(rho_d_eff * dH2_dz, x_pde)[:, 2:3])
+
         conv_H2 = u * dH2_dx + v * dH2_dy + w * dH2_dz
-        diff_species = (1.0 + nu_t / self.sc_t) / (self.re * self.sc / 1000.0)
-        res_species = rho * conv_H2 - diff_species * lap_H2 + q_chem
+        res_species = rho * conv_H2 - div_j_H2 + q_chem
         
         # 6. Post-Flame Radical Recombination Constraint: X_OH -> 0 for z > 40 mm
         mask_downstream = (x_pde[:, 2:3] > (0.040 / config.L_0))
@@ -264,7 +270,11 @@ class CombustorPhysicsLoss(nn.Module):
         """
         out_rake = model(X_rake)
         w_pred = out_rake['w']
-        v_pred = out_rake['v']
+        # Cylindrical tangential swirl velocity V_theta = (x*v - y*u) / r
+        x_r = X_rake[:, 0:1]
+        y_r = X_rake[:, 1:2]
+        r_r = torch.sqrt(x_r**2 + y_r**2 + 1e-8)
+        v_pred = (x_r * out_rake['v'] - y_r * out_rake['u']) / r_r
         p_pred = out_rake['p']
         T_pred = out_rake['T']
         oh_pred = out_rake['X_OH']
@@ -300,17 +310,10 @@ class CombustorPhysicsLoss(nn.Module):
                 pdrop_pred = torch.mean(p_in_pred) - torch.mean(p_out_pred)
                 loss_pdrop = loss_pdrop + (pdrop_pred - pdrop_target) ** 2
                 
-                # Global NOx emissions target
-                phi_t = torch.tensor([[0.0, 0.0, config.L_CHAMBER / config.L_0, phi_val]], device=X_rake.device, dtype=config.TORCH_DTYPE)
-                out_outlet = model(phi_t)
-                target_no = gvals['nox'] / config.NO_REF
-                loss_global = loss_global + (out_outlet['X_NO'][0, 0] - target_no) ** 2
-                
             loss_pdrop = loss_pdrop / len(global_dict)
-            loss_global = loss_global / len(global_dict)
         
         total_data_loss = (loss_w + loss_v + 1.5 * loss_p + loss_T + 1.5 * loss_oh + 
-                           2.0 * loss_q + 1.5 * loss_pdrop + 0.1 * loss_global)
+                           2.0 * loss_q + 1.5 * loss_pdrop)
         return {
             'loss_data_total': total_data_loss,
             'loss_w': loss_w,

@@ -44,7 +44,7 @@ CP_0 = 1005.0               # Specific heat [J/kg.K]
 R_SPECIFIC = 287.05         # Specific gas constant [J/kg.K]
 
 # Dimensionless Numbers
-RE = (RHO_0 * U_0 * L_0) / MU_0  # Reynolds number ~ 8.2e4
+RE = (RHO_0 * U_0 * L_0) / MU_0  # Reynolds number = 8.22e5 (L_0 = 85 mm, U_0 = 151.54 m/s)
 PR = 0.71                        # Molecular Prandtl number
 SC = 0.65                        # Molecular Schmidt number
 DA = 12.8                        # Damkohler number (combustion timescale ratio)
@@ -67,8 +67,12 @@ ALL_DATA_DIRS = {
     1.00: r"D:\CFD\HYDROGEN NEW\RESULTS\SR_1"
 }
 
-TRAIN_DATA_DIRS = ALL_DATA_DIRS  # In Option 1, data across all 4 throttles is pooled
-HOLDOUT_DATA_DIR = r"D:\CFD\HYDROGEN NEW\RESULTS\SR_0.70"
+TRAIN_DATA_DIRS = {
+    0.55: ALL_DATA_DIRS[0.55],
+    0.895: ALL_DATA_DIRS[0.895],
+    1.00: ALL_DATA_DIRS[1.00],
+}
+HOLDOUT_DATA_DIR = ALL_DATA_DIRS[0.70]
 
 # Train/Test Split (80% Train, 20% Test matching D:\CFD\PINN methodology)
 TRAIN_TEST_SPLIT = 0.80
@@ -87,7 +91,7 @@ THROTTLE_CONDITIONS = {
         'p_th_kw': 109.1,
         'u_bulk': 82.5,
         't_in': 300.0,
-        'role': 'train_test_80_20',
+        'role': 'blind_holdout',
         'dir': ALL_DATA_DIRS[0.70]
     },
     'cruise': {
@@ -118,7 +122,7 @@ N_PDE_COLLOCATION = 80000   # Interior domain PDE collocation points
 N_BC_COLLOCATION = 10000    # Boundary condition collocation points
 N_RAR_CANDIDATES = 20000    # Candidate pool for adaptive refinement
 
-BATCH_SIZE_PDE = 1024       # Mini-batch size for PDE collocation
+BATCH_SIZE_PDE = 256        # Mini-batch size for PDE collocation
 BATCH_SIZE_DATA = 1024      # Mini-batch size for anchor data
 
 # ==============================================================================
@@ -131,25 +135,25 @@ RESNET_HIDDEN_DIM = 192     # 192 hidden neurons per block
 ACTIVATION = "silu"         # Swish / SiLU activation for C^2 continuous derivatives
 
 # ==============================================================================
-# 7. LOSS FUNCTION WEIGHTS (Matched to D:\CFD\PINN 500:1 Data-to-PDE Ratio)
+# 7. LOSS FUNCTION WEIGHTS (Physically Scaled for ReLoBRaLo)
 # ==============================================================================
 WEIGHT_DATA = 50.0          # High-priority data anchor loss
-WEIGHT_CONTINUITY = 0.1     # Continuity PDE regularizer
-WEIGHT_MOMENTUM = 0.1       # Momentum Navier-Stokes regularizer
-WEIGHT_SWIRL = 0.1          # Radial swirl equilibrium regularizer
-WEIGHT_ENERGY = 0.05        # Thermal energy conservation regularizer
-WEIGHT_SPECIES = 0.05       # Species conservation regularizer
+WEIGHT_CONTINUITY = 1.0     # Continuity PDE regularizer
+WEIGHT_MOMENTUM = 1.0       # Momentum Navier-Stokes regularizer
+WEIGHT_SWIRL = 1.0          # Radial swirl equilibrium regularizer
+WEIGHT_ENERGY = 1.0         # Thermal energy conservation regularizer
+WEIGHT_SPECIES = 1.0        # Species conservation regularizer
 WEIGHT_WALL = 10.0          # Wall heat flux loss weight
 WEIGHT_PDROP = 5.0          # Macroscopic combustor pressure drop anchor
 
 # ==============================================================================
 # 8. TWO-STAGE OPTIMIZATION PARAMETERS
 # ==============================================================================
-ADAM_STEPS = 3000
+ADAM_STEPS = 1500
 ADAM_LR_INITIAL = 1e-3
 ADAM_LR_FINAL = 1e-5
 
-LBFGS_MAX_ITER = 500
+LBFGS_MAX_ITER = 250
 LBFGS_LR = 0.5
 LBFGS_HISTORY_SIZE = 50
 LBFGS_LINE_SEARCH = "strong_wolfe"

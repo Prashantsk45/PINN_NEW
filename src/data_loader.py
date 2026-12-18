@@ -90,6 +90,9 @@ class CombustorCFDDataset:
         Loads training datasets strictly from Phi in {0.55, 0.895, 1.00}.
         Zero leakage: Holdout Phi = 0.70 is strictly NOT loaded here.
         """
+        for phi in self.train_dirs:
+            if abs(phi - 0.70) < 1e-6:
+                raise ValueError("Data leakage detected: Phi = 0.70 must NOT be in train_dirs!")
         for phi, folder in self.train_dirs.items():
             if not os.path.exists(folder):
                 raise FileNotFoundError(f"Training directory not found: {folder}")
@@ -133,14 +136,14 @@ class CombustorCFDDataset:
                         'X_OH': x_oh
                     })
             
-            # 2. Wall Heat Flux
+            # 2. Wall Heat Flux (restricted to combustor liner domain z in [0, L_CHAMBER])
             whf_path = os.path.join(folder, "WALL HEAT FLUX")
             if os.path.exists(whf_path):
                 p_whf = parse_xy_file(whf_path)
-                wall_pts = p_whf.get('combustor-walls', [])
-                # Downsample to ~500 evenly spaced axial positions along wall
-                if len(wall_pts) > 500:
-                    step = len(wall_pts) // 500
+                wall_pts = [pt for pt in p_whf.get('combustor-walls', []) if 0.0 <= pt[0] <= config.L_CHAMBER]
+                # Downsample to ~1000 evenly spaced axial positions along liner wall
+                if len(wall_pts) > 1000:
+                    step = max(1, len(wall_pts) // 1000)
                     wall_pts = wall_pts[::step]
                 for z_w, q_w in wall_pts:
                     self.wall_records.append({
@@ -214,7 +217,6 @@ class CombustorCFDDataset:
     def get_train_test_tensors(self, split_ratio=config.TRAIN_TEST_SPLIT, random_seed=config.RANDOM_SEED):
         """
         Splits multi-throttle rake and wall data into Train (80%) and Test (20%) sets.
-        Matches exact methodology of D:\CFD\PINN.
         """
         torch.manual_seed(random_seed)
         np.random.seed(random_seed)
@@ -258,6 +260,8 @@ class CombustorCFDDataset:
             'Y_test_wall': Y_test_wall,
             'train_rake_idx': train_rake_idx,
             'test_rake_idx': test_rake_idx,
+            'train_wall_idx': train_wall_idx,
+            'test_wall_idx': test_wall_idx,
             'globals_dict': globals_dict
         }
 
@@ -306,7 +310,7 @@ class CombustorCFDDataset:
                 
         df_holdout = pd.DataFrame(records)
         
-        whf_pts = p_whf.get('combustor-walls', [])
+        whf_pts = [pt for pt in p_whf.get('combustor-walls', []) if 0.0 <= pt[0] <= config.L_CHAMBER]
         df_whf = pd.DataFrame([{'z_m': p[0], 'q_wall': p[1], 'phi': 0.70} for p in whf_pts])
         
         globals_070 = {

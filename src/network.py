@@ -162,8 +162,8 @@ class FourierResPINN(nn.Module):
         v = hydro_raw[:, 1:2]
         w = hydro_raw[:, 2:3]
         p = hydro_raw[:, 3:4]
-        # Softplus guarantees non-negative turbulent eddy viscosity
-        nu_t = F.softplus(hydro_raw[:, 4:5])
+        # Softplus guarantees non-negative turbulent eddy viscosity in physical range (~1e-3)
+        nu_t = 1e-3 * F.softplus(hydro_raw[:, 4:5])
         
         # Temperature output (normalized in [0, 1.2]) and Wall Heat Flux
         T = thermal_raw[:, 0:1]
