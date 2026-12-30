@@ -22,10 +22,15 @@ R_CHAMBER = 0.0425          # Chamber outer radius: 42.5 mm (Diameter 85 mm)
 D_CHAMBER = 2.0 * R_CHAMBER # Chamber diameter: 85 mm
 L_CHAMBER = 0.110           # Chamber length: 110 mm
 
-R_TIP = 0.0150              # Swirler outer tip radius: 15 mm (Diameter 30 mm)
-R_HUB = 0.0060              # Swirler center hub radius: 6 mm (Diameter 12 mm)
+R_TIP = 0.0125              # Outer air channel outer radius: 12.5 mm (Section II.A)
+R_HUB = 0.0085              # Central air nozzle / outer inner radius: 8.5 mm (d = 17 mm)
+R_H2_INNER = 0.007821       # Annular H2 slot inner radius: 7.821 mm
+R_H2_OUTER = 0.008179       # Annular H2 slot outer radius: 8.179 mm
 SWIRL_ANGLE_DEG = 45.0      # Vane angle: 45 degrees
 SWIRL_NUMBER_SG = 0.85      # Geometric swirl number: S_g = 0.85
+M_DOT_AIR = 0.04415         # Constant air mass flow rate [kg/s] (44.15 g/s)
+Q_HEAT_RELEASE = 35.2       # Dimensionless stoichiometric H2 heat-release factor (1 / Y_H2_st)
+T_WALL = 800.0              # Fluent liner wall boundary temperature on rakes [K]
 
 # 7 Standard Axial Measurement Stations [m]
 AXIAL_STATIONS = [0.005, 0.010, 0.015, 0.025, 0.040, 0.060, 0.080]
@@ -60,11 +65,16 @@ Q_WALL_REF = 1.0e6          # Reference wall heat flux [W/m^2] (1 MW/m^2)
 # ==============================================================================
 # 4. MULTI-THROTTLE OPERATING CONDITIONS & PATHS
 # ==============================================================================
+import os
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RAW_FLUENT_DIR = os.path.join(BASE_DIR, "data", "raw_fluent")
+_DEFAULT_RESULTS = RAW_FLUENT_DIR if os.path.exists(RAW_FLUENT_DIR) else r"D:\CFD\HYDROGEN NEW\RESULTS"
+
 ALL_DATA_DIRS = {
-    0.55: r"D:\CFD\HYDROGEN NEW\RESULTS\SR_0.55",
-    0.70: r"D:\CFD\HYDROGEN NEW\RESULTS\SR_0.70",
-    0.895: r"D:\CFD\HYDROGEN NEW\RESULTS\SR_0.895 BASELINE",
-    1.00: r"D:\CFD\HYDROGEN NEW\RESULTS\SR_1"
+    0.55: os.path.join(_DEFAULT_RESULTS, "SR_0.55"),
+    0.70: os.path.join(_DEFAULT_RESULTS, "SR_0.70"),
+    0.895: os.path.join(_DEFAULT_RESULTS, "SR_0.895 BASELINE"),
+    1.00: os.path.join(_DEFAULT_RESULTS, "SR_1")
 }
 
 TRAIN_DATA_DIRS = {
@@ -112,8 +122,8 @@ THROTTLE_CONDITIONS = {
     }
 }
 
-DATA_DIR = r"D:\CFD\HYDROGEN NEW\RESULTS"
-EXP_DIR = r"D:\CFD\HYDROGEN NEW\EXPERIMENTAL_BENCHMARK_DATA"
+DATA_DIR = _DEFAULT_RESULTS
+EXP_DIR = os.path.join(BASE_DIR, "data", "experimental")
 
 # ==============================================================================
 # 5. DATASET & COLLOCATION POINT BUDGET
@@ -137,7 +147,7 @@ ACTIVATION = "silu"         # Swish / SiLU activation for C^2 continuous derivat
 # ==============================================================================
 # 7. LOSS FUNCTION WEIGHTS (Physically Scaled for ReLoBRaLo)
 # ==============================================================================
-WEIGHT_DATA = 50.0          # High-priority data anchor loss
+WEIGHT_DATA = 100.0         # Explicit data anchor scale factor for ReLoBRaLo
 WEIGHT_CONTINUITY = 1.0     # Continuity PDE regularizer
 WEIGHT_MOMENTUM = 1.0       # Momentum Navier-Stokes regularizer
 WEIGHT_SWIRL = 1.0          # Radial swirl equilibrium regularizer

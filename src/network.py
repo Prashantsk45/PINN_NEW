@@ -75,9 +75,9 @@ class FourierResPINN(nn.Module):
     Multi-Head Physics-Informed Neural Network with Fourier Embeddings.
     Inputs: [x_tilde, y_tilde, z_tilde, phi_tilde] (4 dimensions)
     Outputs:
-      - Hydrodynamic Head: [u_tilde, v_tilde, w_tilde, p_tilde, nu_t_tilde] (5 outputs)
-      - Thermal Head: [T_tilde] (1 output)
-      - Species Head: [Y_H2, Y_O2, Y_H2O, Y_OH] (4 outputs)
+      - Hydrodynamic Head: [v_r, v_th, w_tilde, p_tilde, nu_t_tilde] -> [u, v, w, p, nu_t] (5 outputs)
+      - Thermal Head: [T_tilde, q_wall_tilde] (2 outputs)
+      - Species Head: [Y_H2, Y_O2, Y_H2O, X_OH, X_NO] (5 outputs; N2 via Softmax)
     """
     def __init__(self, 
                  fourier_sigma=config.FOURIER_SCALE_SIGMA,
@@ -141,38 +141,54 @@ class FourierResPINN(nn.Module):
                 'Y_OH': alias to X_OH
                 'X_NO': (N, 1) mole fraction NO pollutant (Softplus >= 0)
         """
-        x_spatial = x_in[:, :3]
+        x = x_in[:, 0:1]
+        y = x_in[:, 1:2]
+        z = x_in[:, 2:3]
         phi = x_in[:, 3:4]
-        
-        # 1. Fourier feature embedding
-        features = self.fourier_layer(x_spatial, phi)
+
+        # 1. C4-invariant smooth spatial features: (r, 4*x^2*y^2, z)
+        r = torch.sqrt(x ** 2 + y ** 2 + 1e-6)
+        q4 = 4.0 * (x ** 2) * (y ** 2)
+        x_inv = torch.cat([r, q4, z], dim=-1)
+
+        # 2. Fourier feature embedding + ResNet backbone
+        features = self.fourier_layer(x_inv, phi)
         h = self.act(self.input_layer(features))
-        
-        # 2. ResNet propagation
         for block in self.blocks:
             h = block(h)
-            
+
         # 3. Decoupled Head Evaluation
         hydro_raw = self.hydro_head(h)
         thermal_raw = self.thermal_head(h)
         species_raw = self.species_head(h)
-        
-        # 4. Physical Transformations & Bounds
-        u = hydro_raw[:, 0:1]
-        v = hydro_raw[:, 1:2]
-        w = hydro_raw[:, 2:3]
+
+        # 4. Hard Wall-Distance Function d_wall(x,y) = (1 - 4x^2)(1 - 4y^2)
+        # Vanishes identically on all four flat square walls |x|=0.5 or |y|=0.5
+        d_wall = (1.0 - 4.0 * (x ** 2)) * (1.0 - 4.0 * (y ** 2))
+
+        # C4-equivariant cylindrical-to-Cartesian velocity with exact wall no-slip
+        axis_fade = torch.tanh(r / 0.04)
+        v_r = d_wall * axis_fade * hydro_raw[:, 0:1]
+        v_th = d_wall * axis_fade * hydro_raw[:, 1:2]
+        u = (x * v_r - y * v_th) / r
+        v = (y * v_r + x * v_th) / r
+        w = d_wall * hydro_raw[:, 2:3]
         p = hydro_raw[:, 3:4]
-        # Softplus guarantees non-negative turbulent eddy viscosity in physical range (~1e-3)
         nu_t = 1e-3 * F.softplus(hydro_raw[:, 4:5])
-        
-        # Temperature output (normalized in [0, 1.2]) and Wall Heat Flux
-        T = thermal_raw[:, 0:1]
+
+        # Hard wall temperature T_wall = 800 K identically on all four walls
+        t_wall_tilde = (config.T_WALL - config.T_0) / (config.T_AD - config.T_0)
+        T = t_wall_tilde + d_wall * thermal_raw[:, 0:1]
         q_wall = thermal_raw[:, 1:2]
         
-        # Softplus guarantees non-negative species mass fractions and emissions
-        Y_H2 = F.softplus(species_raw[:, 0:1])
-        Y_O2 = F.softplus(species_raw[:, 1:2])
-        Y_H2O = F.softplus(species_raw[:, 2:3])
+        # Softmax over [Y_H2, Y_O2, Y_H2O, Y_N2] guarantees 0 < Y_k < 1 and sum(Y_k) == 1 identically
+        species_logits = torch.cat([species_raw[:, 0:3], torch.zeros_like(species_raw[:, 0:1])], dim=1)
+        major_mass_fracs = F.softmax(species_logits, dim=1)
+        Y_H2 = major_mass_fracs[:, 0:1]
+        Y_O2 = major_mass_fracs[:, 1:2]
+        Y_H2O = major_mass_fracs[:, 2:3]
+        Y_N2 = major_mass_fracs[:, 3:4]
+        
         X_OH = F.softplus(species_raw[:, 3:4])
         X_NO = F.softplus(species_raw[:, 4:5])
         
@@ -187,6 +203,7 @@ class FourierResPINN(nn.Module):
             'Y_H2': Y_H2,
             'Y_O2': Y_O2,
             'Y_H2O': Y_H2O,
+            'Y_N2': Y_N2,
             'X_OH': X_OH,
             'Y_OH': X_OH,
             'X_NO': X_NO

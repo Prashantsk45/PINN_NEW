@@ -46,6 +46,8 @@ class CombustorPhysicsLoss(nn.Module):
         self.sc_t = config.SC_T
         self.p_scale = config.P_REF / config.P_0  # Converts P_REF-normalized p to P_0 = rho_0*U_0^2 scale
         self.t_ratio = (config.T_AD - config.T_0) / config.T_0  # ~ 6.93
+        self.q_heat = config.Q_HEAT_RELEASE  # ~ 35.2 (1 / Y_H2_st)
+        self.t_wall_tilde = (config.T_WALL - config.T_0) / (config.T_AD - config.T_0)  # 800 K -> 0.2404
 
     def compute_density(self, T_tilde):
         """
@@ -175,74 +177,103 @@ class CombustorPhysicsLoss(nn.Module):
 
         conv_T = u * dT_dx + v * dT_dy + w * dT_dz
         q_chem = self.compute_reaction_rate(T, Y_H2, Y_O2)
-        res_energy = rho * conv_T - div_q_T - q_chem
+        res_energy = rho * conv_T - div_q_T - self.q_heat * q_chem
 
-        # 5. Species Residual (H2 consumption): div(rho * D_eff * grad(Y_H2))
-        grad_H2 = compute_gradient(Y_H2, x_pde)
-        dH2_dx = grad_H2[:, 0:1]
-        dH2_dy = grad_H2[:, 1:2]
-        dH2_dz = grad_H2[:, 2:3]
-
+        # 5. Coupled Species Residuals (2 H2 + O2 -> 2 H2O; mass ratios 1 : 8 : 9)
         d_eff = (1.0 / (self.re * self.sc)) + (nu_t / self.sc_t)
         rho_d_eff = rho * d_eff
-        div_j_H2 = (compute_gradient(rho_d_eff * dH2_dx, x_pde)[:, 0:1] +
-                    compute_gradient(rho_d_eff * dH2_dy, x_pde)[:, 1:2] +
-                    compute_gradient(rho_d_eff * dH2_dz, x_pde)[:, 2:3])
 
-        conv_H2 = u * dH2_dx + v * dH2_dy + w * dH2_dz
-        res_species = rho * conv_H2 - div_j_H2 + q_chem
-        
-        # 6. Post-Flame Radical Recombination Constraint: X_OH -> 0 for z > 40 mm
-        mask_downstream = (x_pde[:, 2:3] > (0.040 / config.L_0))
-        if mask_downstream.any():
-            loss_recomb = torch.mean(outputs['X_OH'][mask_downstream] ** 2)
-        else:
-            loss_recomb = torch.tensor(0.0, device=x_pde.device)
-        
+        def _species_transport(Y_k):
+            g = compute_gradient(Y_k, x_pde)
+            dx, dy, dz = g[:, 0:1], g[:, 1:2], g[:, 2:3]
+            div_j = (compute_gradient(rho_d_eff * dx, x_pde)[:, 0:1] +
+                     compute_gradient(rho_d_eff * dy, x_pde)[:, 1:2] +
+                     compute_gradient(rho_d_eff * dz, x_pde)[:, 2:3])
+            conv = u * dx + v * dy + w * dz
+            return rho * conv - div_j
+
+        res_H2 = _species_transport(Y_H2) + q_chem
+        res_O2 = _species_transport(Y_O2) + 8.0 * q_chem
+        res_H2O = _species_transport(Y_H2O) - 9.0 * q_chem
+
+        # 6. Integral axial mass flux across square cross-section (6x6 quadrature at 1 z-plane per step)
+        # Note: C4 symmetry and wall no-slip / T_wall=800K are now hard-enforced in network.py
+        r_half = config.R_CHAMBER / config.L_0  # 0.5
+        g1d = torch.linspace(-r_half, r_half, 6, device=x_pde.device)
+        gx, gy = torch.meshgrid(g1d, g1d, indexing='ij')
+        gx_f, gy_f = gx.reshape(-1, 1), gy.reshape(-1, 1)
+        area_m2 = config.D_CHAMBER ** 2
+        z_val = float(torch.rand(1).item() * 0.7 + 0.15)  # z/L in [0.15, 0.85]
+        phi_s = x_pde[0, 3].detach()
+        pts_z = torch.cat([gx_f, gy_f,
+                           torch.full_like(gx_f, z_val * config.L_CHAMBER / config.L_0),
+                           torch.full_like(gx_f, phi_s)], dim=1)
+        out_z = model(pts_z)
+        rho_z = self.compute_density(out_z['T'])
+        mdot_pred = area_m2 * config.RHO_0 * config.U_0 * torch.mean(rho_z * out_z['w'])
+        mdot_h2 = 0.00063 + (0.00115 - 0.00063) * (phi_s - 0.55) / 0.45
+        mdot_target = config.M_DOT_AIR + mdot_h2
+        loss_mflux = ((mdot_pred - mdot_target) / config.M_DOT_AIR) ** 2
+
         return {
-            'loss_cont': torch.mean(res_cont ** 2),
+            'loss_cont': torch.mean(res_cont ** 2) + 0.05 * loss_mflux,
             'loss_mom': torch.mean(res_mom_x ** 2) + torch.mean(res_mom_y ** 2) + torch.mean(res_mom_z ** 2),
             'loss_swirl': torch.mean(res_swirl ** 2),
             'loss_energy': torch.mean(res_energy ** 2),
-            'loss_species': torch.mean(res_species ** 2),
-            'loss_recomb': loss_recomb
+            'loss_species': torch.mean(res_H2 ** 2) + 0.1 * torch.mean(res_O2 ** 2) + 0.1 * torch.mean(res_H2O ** 2)
         }
 
     def boundary_residuals(self, model, bc_dict):
         """
-        Evaluates boundary conditions on boundary collocation points.
+        Evaluates boundary conditions matching Section II.A geometry & constant air mass flow.
         """
-        # 1. Swirler Inlet (z = 0, annular injector)
+        # 1. Coaxial Dual-Swirl Inlet (z = 0, r <= 12.5 mm)
         in_pts = bc_dict['inlet']
         out_in = model(in_pts)
+        x_in = in_pts[:, 0:1] * config.L_0
+        y_in = in_pts[:, 1:2] * config.L_0
+        r_in_m = torch.sqrt(x_in**2 + y_in**2 + 1e-12)
         phi_in = in_pts[:, 3:4]
-        w_target = 0.5 + 0.6 * (phi_in - 0.55) / 0.45
+
+        is_inner = (r_in_m < config.R_HUB).float()
+        is_h2 = ((r_in_m >= config.R_H2_INNER) & (r_in_m <= config.R_H2_OUTER)).float()
+        is_outer = (r_in_m > config.R_HUB).float()
+
+        w_inner = 53.7 / config.U_0
+        vth_inner = 29.5 / config.U_0
+        w_outer = 105.3 / config.U_0
+        vth_outer = 58.0 / config.U_0
+        w_fuel = (21.6 + (39.4 - 21.6) * (phi_in - 0.55) / 0.45) / config.U_0
+
+        w_target = is_inner * (1.0 - is_h2) * w_inner + is_h2 * w_fuel + is_outer * w_outer
+        vth_target = is_inner * (1.0 - is_h2) * vth_inner + is_outer * vth_outer
+
+        r_in_nd = torch.sqrt(in_pts[:, 0:1]**2 + in_pts[:, 1:2]**2 + 1e-8)
+        v_th_in = (in_pts[:, 0:1] * out_in['v'] - in_pts[:, 1:2] * out_in['u']) / r_in_nd
+
         loss_in_vel = torch.mean((out_in['w'] - w_target)**2)
+        loss_in_swirl = torch.mean((v_th_in - vth_target)**2)
         loss_in_temp = torch.mean((out_in['T'] - 0.0)**2)
-        
-        # Swirl angle target: V_theta = w * tan(45 deg) = w
-        x_in = in_pts[:, 0:1]
-        y_in = in_pts[:, 1:2]
-        r_in = torch.sqrt(x_in**2 + y_in**2 + 1e-4)
-        v_th_in = (x_in * out_in['v'] - y_in * out_in['u']) / r_in
-        loss_in_swirl = torch.mean((v_th_in - out_in['w'])**2)
-        
-        # 2. Dump Wall & Liner Walls (No-slip: u = v = w = 0)
+
+        # Species inlet BCs: pure H2 in annular slot, air (Y_O2=0.233, Y_H2=0, Y_H2O=0) elsewhere
+        y_h2_in = is_h2
+        y_o2_in = (1.0 - is_h2) * 0.233
+        loss_in_spec = (torch.mean((out_in['Y_H2'] - y_h2_in)**2) +
+                        torch.mean((out_in['Y_O2'] - y_o2_in)**2) +
+                        torch.mean(out_in['Y_H2O']**2))
+
+        # 2. Dump Wall (No-slip; liner wall no-slip & T_wall=800K are hard-enforced in network.py)
         dump_pts = bc_dict['dump']
         out_dump = model(dump_pts)
         loss_dump_noslip = torch.mean(out_dump['u']**2 + out_dump['v']**2 + out_dump['w']**2)
-        
-        wall_pts = bc_dict['wall']
-        out_wall = model(wall_pts)
-        loss_wall_noslip = torch.mean(out_wall['u']**2 + out_wall['v']**2 + out_wall['w']**2)
-        
+
         # 3. Combustor Outlet (p = 0)
         out_pts = bc_dict['outlet']
         out_outlet = model(out_pts)
         loss_out_p = torch.mean(out_outlet['p']**2)
-        
-        loss_bc = (loss_in_vel + loss_in_temp + loss_in_swirl + 
-                   loss_dump_noslip + loss_wall_noslip + loss_out_p)
+
+        loss_bc = (loss_in_vel + loss_in_temp + loss_in_swirl + loss_in_spec +
+                   loss_dump_noslip + loss_out_p)
         return loss_bc
 
     def data_residual(self, model, X_data, Y_data):

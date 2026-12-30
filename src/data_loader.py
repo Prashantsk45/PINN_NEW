@@ -77,8 +77,12 @@ class CombustorCFDDataset:
     and global aerothermodynamic scalars (Tmax, Delta_p, NOx, Tout)
     across the training envelope: Phi in {0.55, 0.895, 1.00}.
     """
-    def __init__(self, train_dirs=config.TRAIN_DATA_DIRS, exp_dir=config.EXP_DIR):
-        self.train_dirs = train_dirs
+    def __init__(self, train_dirs=None, exp_dir=config.EXP_DIR, holdout_phi=0.70):
+        self.holdout_phi = holdout_phi
+        if train_dirs is None:
+            self.train_dirs = {k: v for k, v in config.ALL_DATA_DIRS.items() if abs(k - holdout_phi) > 1e-6}
+        else:
+            self.train_dirs = train_dirs
         self.exp_dir = exp_dir
         self.training_records = []
         self.wall_records = []
@@ -87,12 +91,12 @@ class CombustorCFDDataset:
 
     def load_training_data(self):
         """
-        Loads training datasets strictly from Phi in {0.55, 0.895, 1.00}.
-        Zero leakage: Holdout Phi = 0.70 is strictly NOT loaded here.
+        Loads training datasets strictly excluding holdout_phi (default 0.70).
+        Zero leakage: holdout_phi is strictly NOT loaded here.
         """
         for phi in self.train_dirs:
-            if abs(phi - 0.70) < 1e-6:
-                raise ValueError("Data leakage detected: Phi = 0.70 must NOT be in train_dirs!")
+            if abs(phi - self.holdout_phi) < 1e-6:
+                raise ValueError(f"Data leakage detected: Phi = {self.holdout_phi} must NOT be in train_dirs!")
         for phi, folder in self.train_dirs.items():
             if not os.path.exists(folder):
                 raise FileNotFoundError(f"Training directory not found: {folder}")
@@ -265,10 +269,12 @@ class CombustorCFDDataset:
             'globals_dict': globals_dict
         }
 
-    def load_holdout_benchmark_data(self, holdout_dir=config.HOLDOUT_DATA_DIR):
+    def load_holdout_benchmark_data(self, holdout_dir=None, phi_val=0.70):
         """
-        Post-training evaluation ONLY. Loads Phi = 0.70 ground truth from CFD.
+        Post-training evaluation ONLY. Loads ground truth from CFD for a held-out Phi.
         """
+        if holdout_dir is None:
+            holdout_dir = config.ALL_DATA_DIRS.get(phi_val, config.HOLDOUT_DATA_DIR)
         if not os.path.exists(holdout_dir):
             raise FileNotFoundError(f"Holdout directory not found: {holdout_dir}")
             
@@ -300,7 +306,7 @@ class CombustorCFDDataset:
                     'y_m': 0.0,
                     'z_m': z_m,
                     'r_m': abs(r_m),
-                    'phi': 0.70,
+                    'phi': float(phi_val),
                     'w_z': w_z,
                     'v_th': v_dict.get(rk, 0.0),
                     'p': p_dict.get(rk, 0.0),
@@ -311,7 +317,7 @@ class CombustorCFDDataset:
         df_holdout = pd.DataFrame(records)
         
         whf_pts = [pt for pt in p_whf.get('combustor-walls', []) if 0.0 <= pt[0] <= config.L_CHAMBER]
-        df_whf = pd.DataFrame([{'z_m': p[0], 'q_wall': p[1], 'phi': 0.70} for p in whf_pts])
+        df_whf = pd.DataFrame([{'z_m': p[0], 'q_wall': p[1], 'phi': float(phi_val)} for p in whf_pts])
         
         globals_070 = {
             'nox': parse_scalar_report(os.path.join(holdout_dir, "Exit NOx")),

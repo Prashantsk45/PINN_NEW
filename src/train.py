@@ -34,16 +34,16 @@ def compute_sha256(filepath):
             sha256.update(chunk)
     return sha256.hexdigest().upper()
 
-def run_training(num_adam_steps=config.ADAM_STEPS, num_lbfgs_steps=config.LBFGS_MAX_ITER, resume=False, mode="pinn"):
+def run_training(num_adam_steps=config.ADAM_STEPS, num_lbfgs_steps=config.LBFGS_MAX_ITER, resume=False, mode="pinn", holdout_phi=0.70):
     device = config.DEVICE
     assert mode in ("pinn", "data_only"), f"Unknown mode: {mode}"
-    print(f"=== Starting Multi-Physics DA-PINN Training (mode={mode}) on Device: {device} ===", flush=True)
+    print(f"=== Starting Multi-Physics DA-PINN Training (mode={mode}, holdout_phi={holdout_phi}) on Device: {device} ===", flush=True)
     if torch.cuda.is_available():
         print(f"GPU: {torch.cuda.get_device_name(0)} (VRAM: {torch.cuda.get_device_properties(0).total_memory / 1e9:.2f} GB)", flush=True)
 
-    # 1. Load Multi-Throttle Dataset STRICTLY from Phi in {0.55, 0.895, 1.00}
-    print("\n--- Ingesting Training Datasets (Phi in {0.55, 0.895, 1.00}; Phi=0.70 strictly held out) ---", flush=True)
-    dataset = CombustorCFDDataset()
+    # 1. Load Multi-Throttle Dataset STRICTLY excluding holdout_phi
+    print(f"\n--- Ingesting Training Datasets (Phi={holdout_phi} strictly held out) ---", flush=True)
+    dataset = CombustorCFDDataset(holdout_phi=holdout_phi)
     split_data = dataset.get_train_test_tensors(split_ratio=config.TRAIN_TEST_SPLIT, random_seed=config.RANDOM_SEED)
     
     X_train_rake = split_data['X_train_rake'].to(device)
@@ -72,25 +72,26 @@ def run_training(num_adam_steps=config.ADAM_STEPS, num_lbfgs_steps=config.LBFGS_
     os.makedirs(model_dir, exist_ok=True)
     os.makedirs(data_dir, exist_ok=True)
 
-    # Save exact split manifest for reproducibility audit
-    manifest_path = os.path.join(data_dir, "split_manifest.json")
-    manifest = {
-        "train_phis": sorted(list(config.TRAIN_DATA_DIRS.keys())),
-        "holdout_phi": 0.70,
-        "random_seed": config.RANDOM_SEED,
-        "train_test_split": config.TRAIN_TEST_SPLIT,
-        "n_train_rake": int(X_train_rake.shape[0]),
-        "n_val_rake": int(X_val_rake.shape[0]),
-        "n_train_wall": int(X_train_wall.shape[0]),
-        "n_val_wall": int(X_val_wall.shape[0]),
-        "train_rake_idx": split_data['train_rake_idx'].tolist(),
-        "test_rake_idx": split_data['test_rake_idx'].tolist(),
-        "train_wall_idx": split_data['train_wall_idx'].tolist(),
-        "test_wall_idx": split_data['test_wall_idx'].tolist(),
-    }
-    with open(manifest_path, "w") as mf:
-        json.dump(manifest, mf, indent=2)
-    print(f"Saved zero-leakage split manifest to {manifest_path}", flush=True)
+    # Save exact split manifest for primary holdout_phi = 0.70
+    if abs(holdout_phi - 0.70) < 1e-6:
+        manifest_path = os.path.join(data_dir, "split_manifest.json")
+        manifest = {
+            "train_phis": sorted(list(dataset.train_dirs.keys())),
+            "holdout_phi": holdout_phi,
+            "random_seed": config.RANDOM_SEED,
+            "train_test_split": config.TRAIN_TEST_SPLIT,
+            "n_train_rake": int(X_train_rake.shape[0]),
+            "n_val_rake": int(X_val_rake.shape[0]),
+            "n_train_wall": int(X_train_wall.shape[0]),
+            "n_val_wall": int(X_val_wall.shape[0]),
+            "train_rake_idx": split_data['train_rake_idx'].tolist(),
+            "test_rake_idx": split_data['test_rake_idx'].tolist(),
+            "train_wall_idx": split_data['train_wall_idx'].tolist(),
+            "test_wall_idx": split_data['test_wall_idx'].tolist(),
+        }
+        with open(manifest_path, "w") as mf:
+            json.dump(manifest, mf, indent=2)
+        print(f"Saved zero-leakage split manifest to {manifest_path}", flush=True)
 
     # 3. Collocation Points Initialization
     print(f"Sampling {config.N_PDE_COLLOCATION:,} interior points and {config.N_BC_COLLOCATION:,} boundary points...", flush=True)
@@ -132,7 +133,11 @@ def run_training(num_adam_steps=config.ADAM_STEPS, num_lbfgs_steps=config.LBFGS_
     }
 
     best_val_score = float('inf')
-    ckpt_name = "best_multi_physics_model.pt" if mode == "pinn" else "data_only_model.pt"
+    if abs(holdout_phi - 0.70) < 1e-6:
+        ckpt_name = "best_multi_physics_model.pt" if mode == "pinn" else "data_only_model.pt"
+    else:
+        tag = str(holdout_phi).replace(".", "")
+        ckpt_name = f"loto_phi{tag}_{mode}_model.pt"
     best_checkpoint_path = os.path.join(model_dir, ckpt_name)
     start_step = 1
     
@@ -176,7 +181,7 @@ def run_training(num_adam_steps=config.ADAM_STEPS, num_lbfgs_steps=config.LBFGS_
             weight_dict, total_loss = balancer.update(scaled_terms)
         else:
             pde_dict = {k: torch.tensor(0.0, device=device) for k in
-                        ['loss_cont', 'loss_mom', 'loss_swirl', 'loss_energy', 'loss_species', 'loss_recomb']}
+                        ['loss_cont', 'loss_mom', 'loss_swirl', 'loss_energy', 'loss_species']}
             weight_dict = {name: (1.0 if name in ('data', 'bc') else 0.0) for name in loss_names}
             total_loss = config.WEIGHT_DATA * loss_data + 1.0 * loss_bc
 
@@ -225,7 +230,7 @@ def run_training(num_adam_steps=config.ADAM_STEPS, num_lbfgs_steps=config.LBFGS_
             history['swirl_loss'].append(pde_dict['loss_swirl'].item())
             history['energy_loss'].append(pde_dict['loss_energy'].item())
             history['species_loss'].append(pde_dict['loss_species'].item())
-            history['recomb_loss'].append(pde_dict['loss_recomb'].item())
+            history['recomb_loss'].append(0.0)
             for name in loss_names:
                 history['weights'][name].append(weight_dict[name])
             history['val_l2_w'].append(l2_w.item())
@@ -263,20 +268,19 @@ def run_training(num_adam_steps=config.ADAM_STEPS, num_lbfgs_steps=config.LBFGS_
         print(f"\n--- Stage 2: Memory-Safe L-BFGS Optimizer ({num_lbfgs_steps:,} Steps) ---", flush=True)
         optimizer_lbfgs = optim.LBFGS(
             model.parameters(),
-            lr=0.5,
+            lr=0.02,
             max_iter=5,
             history_size=10,
-            line_search_fn=None
+            line_search_fn="strong_wolfe"
         )
 
         lbfgs_start = time.time()
-        lbfgs_batch_size = config.BATCH_SIZE_PDE
+        lbfgs_batch_size = min(512, x_pde_all.shape[0])
         num_lbfgs_rounds = max(1, num_lbfgs_steps // 5)
-        
-        for round_idx in range(1, num_lbfgs_rounds + 1):
-            idx_lbfgs = torch.randint(0, x_pde_all.shape[0], (lbfgs_batch_size,), device=device)
-            x_lbfgs = x_pde_all[idx_lbfgs].clone().detach().requires_grad_(True)
+        idx_lbfgs_fixed = torch.randint(0, x_pde_all.shape[0], (lbfgs_batch_size,), device=device)
+        x_lbfgs_fixed = x_pde_all[idx_lbfgs_fixed].clone().detach().requires_grad_(True)
 
+        for round_idx in range(1, num_lbfgs_rounds + 1):
             def closure():
                 optimizer_lbfgs.zero_grad()
                 loss_bc_l = loss_engine.boundary_residuals(model, bc_dict)
@@ -285,7 +289,7 @@ def run_training(num_adam_steps=config.ADAM_STEPS, num_lbfgs_steps=config.LBFGS_
                 )
                 loss_data_l = data_dict_l['loss_data_total']
                 if mode == "pinn":
-                    pde_dict_l = loss_engine.pde_residuals(model, x_lbfgs)
+                    pde_dict_l = loss_engine.pde_residuals(model, x_lbfgs_fixed)
                     frozen_w = balancer.lambdas.detach()
                     total_loss_l = (
                         frozen_w[0] * config.WEIGHT_DATA * loss_data_l +
@@ -302,11 +306,20 @@ def run_training(num_adam_steps=config.ADAM_STEPS, num_lbfgs_steps=config.LBFGS_
                 return total_loss_l
 
             loss_val = optimizer_lbfgs.step(closure)
-            
-            if round_idx % 20 == 0 or round_idx == 1 or round_idx == num_lbfgs_rounds:
+
+            if round_idx % 10 == 0 or round_idx == 1 or round_idx == num_lbfgs_rounds:
                 elapsed_lbfgs = time.time() - lbfgs_start
                 cur_step = num_adam_steps + round_idx * 5
-                # Log L-BFGS progress into history
+                loss_bc_eval = loss_engine.boundary_residuals(model, bc_dict)
+                data_dict_eval = loss_engine.data_residual_multiphysics(
+                    model, X_train_rake, Y_train_rake, X_train_wall, Y_train_wall, globals_dict
+                )
+                if mode == "pinn":
+                    pde_dict_eval = loss_engine.pde_residuals(model, x_lbfgs_fixed)
+                else:
+                    pde_dict_eval = {k: torch.tensor(0.0, device=device) for k in
+                                     ['loss_cont', 'loss_mom', 'loss_swirl', 'loss_energy', 'loss_species']}
+
                 model.eval()
                 with torch.no_grad():
                     val_out = model(X_val_rake)
@@ -319,19 +332,20 @@ def run_training(num_adam_steps=config.ADAM_STEPS, num_lbfgs_steps=config.LBFGS_
                     l2_p = torch.norm(val_out['p'] - Y_val_rake[:, 2:3]) / (torch.norm(Y_val_rake[:, 2:3]) + 1e-6)
                     l2_T = torch.norm(val_out['T'] - Y_val_rake[:, 3:4]) / (torch.norm(Y_val_rake[:, 3:4]) + 1e-6)
                     l2_oh = torch.norm(val_out['X_OH'] - Y_val_rake[:, 4:5]) / (torch.norm(Y_val_rake[:, 4:5]) + 1e-4)
+                    val_score = (l2_w + l2_v + l2_p + l2_T + l2_oh).item()
                 model.train()
 
                 history['step'].append(cur_step)
                 history['stage'].append('lbfgs')
                 history['total_loss'].append(float(loss_val.item()))
-                history['data_loss'].append(history['data_loss'][-1] if history['data_loss'] else 0.0)
-                history['bc_loss'].append(history['bc_loss'][-1] if history['bc_loss'] else 0.0)
-                history['cont_loss'].append(history['cont_loss'][-1] if history['cont_loss'] else 0.0)
-                history['mom_loss'].append(history['mom_loss'][-1] if history['mom_loss'] else 0.0)
-                history['swirl_loss'].append(history['swirl_loss'][-1] if history['swirl_loss'] else 0.0)
-                history['energy_loss'].append(history['energy_loss'][-1] if history['energy_loss'] else 0.0)
-                history['species_loss'].append(history['species_loss'][-1] if history['species_loss'] else 0.0)
-                history['recomb_loss'].append(history['recomb_loss'][-1] if history['recomb_loss'] else 0.0)
+                history['data_loss'].append(float(data_dict_eval['loss_data_total'].item()))
+                history['bc_loss'].append(float(loss_bc_eval.item()))
+                history['cont_loss'].append(float(pde_dict_eval['loss_cont'].item()))
+                history['mom_loss'].append(float(pde_dict_eval['loss_mom'].item()))
+                history['swirl_loss'].append(float(pde_dict_eval['loss_swirl'].item()))
+                history['energy_loss'].append(float(pde_dict_eval['loss_energy'].item()))
+                history['species_loss'].append(float(pde_dict_eval['loss_species'].item()))
+                history['recomb_loss'].append(0.0)
                 for name in loss_names:
                     history['weights'][name].append(float(balancer.lambdas[loss_names.index(name)].item()) if mode == "pinn" else (1.0 if name in ('data', 'bc') else 0.0))
                 history['val_l2_w'].append(l2_w.item())
@@ -339,10 +353,23 @@ def run_training(num_adam_steps=config.ADAM_STEPS, num_lbfgs_steps=config.LBFGS_
                 history['val_l2_p'].append(l2_p.item())
                 history['val_l2_T'].append(l2_T.item())
                 history['val_l2_oh'].append(l2_oh.item())
-                history['learning_rate'].append(0.5)
+                history['learning_rate'].append(0.05)
                 history['wall_clock_sec'].append(time.time() - start_time)
 
-                print(f"  [L-BFGS Iter {round_idx*5:4d}/{num_lbfgs_steps}] Loss: {loss_val.item():.4e} | Elapsed: {elapsed_lbfgs:.1f}s", flush=True)
+                if val_score < best_val_score:
+                    best_val_score = val_score
+                    torch.save({
+                        'model_state_dict': model.state_dict(),
+                        'best_val_score': best_val_score,
+                        'step': cur_step,
+                        'l2_w': l2_w.item(),
+                        'l2_v': l2_v.item(),
+                        'l2_p': l2_p.item(),
+                        'l2_T': l2_T.item(),
+                        'l2_oh': l2_oh.item()
+                    }, best_checkpoint_path)
+
+                print(f"  [L-BFGS Iter {round_idx*5:4d}/{num_lbfgs_steps}] Loss: {loss_val.item():.4e} | ValScore: {val_score:.4f} | Elapsed: {elapsed_lbfgs:.1f}s", flush=True)
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
@@ -390,7 +417,11 @@ def run_training(num_adam_steps=config.ADAM_STEPS, num_lbfgs_steps=config.LBFGS_
     print(f"\nTOTAL TRAINING RUNTIME: {total_elapsed/60.0:.2f} minutes ({total_elapsed:.1f} seconds).", flush=True)
 
     # 7. Final Checkpointing & SHA-256 Locking
-    final_name = "final_multi_physics_model.pt" if mode == "pinn" else "final_data_only_model.pt"
+    if abs(holdout_phi - 0.70) < 1e-6:
+        final_name = "final_multi_physics_model.pt" if mode == "pinn" else "final_data_only_model.pt"
+    else:
+        tag = str(holdout_phi).replace(".", "")
+        final_name = f"loto_phi{tag}_{mode}_final.pt"
     final_checkpoint_path = os.path.join(model_dir, final_name)
     torch.save({
         'model_state_dict': model.state_dict(),
@@ -417,7 +448,11 @@ def run_training(num_adam_steps=config.ADAM_STEPS, num_lbfgs_steps=config.LBFGS_
     # Save training history with checksums
     history['sha256_best_model'] = sha_best
     history['sha256_final_model'] = sha_final
-    hist_name = "multi_physics_training_history.json" if mode == "pinn" else "data_only_training_history.json"
+    if abs(holdout_phi - 0.70) < 1e-6:
+        hist_name = "multi_physics_training_history.json" if mode == "pinn" else "data_only_training_history.json"
+    else:
+        tag = str(holdout_phi).replace(".", "")
+        hist_name = f"loto_phi{tag}_{mode}_history.json"
     history_path = os.path.join(data_dir, hist_name)
     with open(history_path, 'w') as f:
         json.dump(history, f, indent=2)
@@ -429,7 +464,8 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", type=str, default="pinn", choices=["pinn", "data_only"])
+    parser.add_argument("--holdout-phi", type=float, default=0.70)
     parser.add_argument("--adam-steps", type=int, default=config.ADAM_STEPS)
     parser.add_argument("--lbfgs-steps", type=int, default=config.LBFGS_MAX_ITER)
     args = parser.parse_args()
-    run_training(num_adam_steps=args.adam_steps, num_lbfgs_steps=args.lbfgs_steps, mode=args.mode)
+    run_training(num_adam_steps=args.adam_steps, num_lbfgs_steps=args.lbfgs_steps, mode=args.mode, holdout_phi=args.holdout_phi)

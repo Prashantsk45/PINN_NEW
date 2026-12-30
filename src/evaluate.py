@@ -288,6 +288,8 @@ def evaluate_multi_physics_holdout(model_path=None, device=config.DEVICE):
 
     # Baseline 2: Matched Data+BC-Only NN
     data_only_metrics = {}
+    do_pde_rms = {}
+    do_model = None
     data_only_path = os.path.join(os.path.dirname(model_path), "data_only_model.pt")
     if os.path.exists(data_only_path):
         do_model = FourierResPINN().to(device)
@@ -312,10 +314,70 @@ def evaluate_multi_physics_holdout(model_path=None, device=config.DEVICE):
             'OH_mole_fraction': calc_metrics(df_holdout['X_OH'].values, do_oh),
             'wall_heat_flux_qw': calc_metrics(df_whf['q_wall'].values, do_qw),
         }
+        pde_do = loss_eng.pde_residuals(do_model, x_hold_pde)
+        do_pde_rms = {
+            'continuity_rms': float(torch.sqrt(pde_do['loss_cont']).item()),
+            'momentum_rms': float(torch.sqrt(pde_do['loss_mom'] / 3.0).item()),
+            'swirl_rms': float(torch.sqrt(pde_do['loss_swirl']).item()),
+            'energy_rms': float(torch.sqrt(pde_do['loss_energy']).item()),
+            'species_rms': float(torch.sqrt(pde_do['loss_species']).item()),
+        }
 
+    audit['data_only_unweighted_pde_rms'] = do_pde_rms
     audit['baselines_phi070'] = {
         'linear_phi_interpolation': interp_metrics,
         'data_bc_only_nn': data_only_metrics,
+    }
+
+    # Physical Sanity Checks: Mass Flux Conservation, 90-deg C4 Symmetry, & Species Sum
+    def compute_mass_flux_g_s(m_net, z_mm_list=(2.5, 25.0, 60.0, 110.0)):
+        r_half = config.R_CHAMBER / config.L_0
+        g1d = torch.linspace(-r_half, r_half, 25, device=device)
+        gx, gy = torch.meshgrid(g1d, g1d, indexing='ij')
+        gx_f, gy_f = gx.reshape(-1, 1), gy.reshape(-1, 1)
+        area_m2 = config.D_CHAMBER ** 2
+        res_mf = {}
+        with torch.no_grad():
+            for z_mm in z_mm_list:
+                pts = torch.cat([gx_f, gy_f,
+                                 torch.full_like(gx_f, (z_mm * 1e-3) / config.L_0),
+                                 torch.full_like(gx_f, 0.70)], dim=1)
+                out = m_net(pts)
+                rho = loss_eng.compute_density(out['T'])
+                mdot = float((area_m2 * config.RHO_0 * config.U_0 * torch.mean(rho * out['w'])).item() * 1000.0)
+                res_mf[f"z_{z_mm}mm"] = mdot
+        return res_mf
+
+    def compute_offplane_peaks(m_net):
+        r_line = torch.linspace(-config.R_CHAMBER / config.L_0, config.R_CHAMBER / config.L_0, 201, device=device).unsqueeze(1)
+        zeros = torch.zeros_like(r_line)
+        res_sym = {}
+        with torch.no_grad():
+            for z_mm in (25.0, 80.0):
+                z_nd = torch.full_like(r_line, (z_mm * 1e-3) / config.L_0)
+                phi_nd = torch.full_like(r_line, 0.70)
+                w_y0 = m_net(torch.cat([r_line, zeros, z_nd, phi_nd], dim=1))['w'].max().item() * config.U_0
+                w_x0 = m_net(torch.cat([zeros, r_line, z_nd, phi_nd], dim=1))['w'].max().item() * config.U_0
+                res_sym[f"z_{int(z_mm)}mm_y0_peak_m_s"] = float(w_y0)
+                res_sym[f"z_{int(z_mm)}mm_x0_peak_m_s"] = float(w_x0)
+        return res_sym
+
+    with torch.no_grad():
+        x_5k = sampler.sample_interior_points(5000).detach().to(device)
+        x_5k[:, 3] = 0.70
+        sp_out = model(x_5k)
+        sum_3 = (sp_out['Y_H2'] + sp_out['Y_O2'] + sp_out['Y_H2O']).cpu().numpy()
+        sum_4 = (sp_out['Y_H2'] + sp_out['Y_O2'] + sp_out['Y_H2O'] + sp_out['Y_N2']).cpu().numpy()
+
+    audit['physics_verification'] = {
+        'target_mass_flux_g_s': 44.97,
+        'pinn_mass_flux_g_s': compute_mass_flux_g_s(model),
+        'data_only_mass_flux_g_s': compute_mass_flux_g_s(do_model) if do_model is not None else {},
+        'pinn_offplane_symmetry': compute_offplane_peaks(model),
+        'data_only_offplane_symmetry': compute_offplane_peaks(do_model) if do_model is not None else {},
+        'species_sum_H2_O2_H2O_max': float(np.max(sum_3)),
+        'species_sum_all4_min': float(np.min(sum_4)),
+        'species_sum_all4_max': float(np.max(sum_4)),
     }
 
     # Save Predictions CSV
@@ -358,5 +420,159 @@ def evaluate_multi_physics_holdout(model_path=None, device=config.DEVICE):
     print(f"Audit JSON:      {audit_json_path}")
     return audit
 
+
+def evaluate_loto_cv(device=config.DEVICE):
+    """
+    Evaluates all 3 Leave-One-Condition-Out Cross-Validation (LOCO-CV) folds:
+      Fold 1: Phi = 0.70  (interpolation, trained on {0.55, 0.895, 1.00})
+      Fold 2: Phi = 0.895 (interpolation, trained on {0.55, 0.70, 1.00})
+      Fold 3: Phi = 1.00  (extrapolation, trained on {0.55, 0.70, 0.895})
+    Saves data/loto_cv_report.json.
+    """
+    from physics_loss import CombustorPhysicsLoss
+    from collocation_sampler import CombustorCollocationSampler
+
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    models_dir = os.path.join(base_dir, "models")
+    data_dir = os.path.join(base_dir, "data")
+    os.makedirs(data_dir, exist_ok=True)
+
+    folds = [
+        {"phi": 0.70, "ckpt": "best_multi_physics_model.pt", "regime": "interpolation", "bracket": (0.55, 0.895)},
+        {"phi": 0.895, "ckpt": "loto_phi0895_pinn_model.pt", "regime": "interpolation", "bracket": (0.70, 1.00)},
+        {"phi": 1.00, "ckpt": "loto_phi10_pinn_model.pt", "regime": "extrapolation", "bracket": None},
+    ]
+
+    def calc_metrics(y_true, y_pred):
+        y_true = np.asarray(y_true, dtype=np.float64)
+        y_pred = np.asarray(y_pred, dtype=np.float64)
+        ss_res = np.sum((y_true - y_pred) ** 2)
+        ss_tot = np.sum((y_true - np.mean(y_true)) ** 2)
+        r2 = float(1.0 - ss_res / (ss_tot + 1e-12))
+        rmse = float(np.sqrt(np.mean((y_true - y_pred) ** 2)))
+        mae = float(np.mean(np.abs(y_true - y_pred)))
+        rel_l2 = float(np.linalg.norm(y_true - y_pred) / (np.linalg.norm(y_true) + 1e-12) * 100.0)
+        return {"r2": r2, "rmse": rmse, "mae": mae, "rel_l2_pct": rel_l2}
+
+    dataset = CombustorCFDDataset()
+    loss_eng = CombustorPhysicsLoss().to(device)
+    loto_report = {"folds": {}}
+
+    print("=== 3-Fold LOCO-CV Multi-Physics Evaluation ===", flush=True)
+    for fold in folds:
+        phi = fold["phi"]
+        ckpt_path = os.path.join(models_dir, fold["ckpt"])
+        if not os.path.exists(ckpt_path):
+            print(f"[SKIP] Missing checkpoint for Phi={phi}: {ckpt_path}")
+            continue
+
+        sha = compute_sha256(ckpt_path)
+        model = FourierResPINN().to(device)
+        ckpt = torch.load(ckpt_path, map_location=device)
+        model.load_state_dict(ckpt["model_state_dict"])
+        model.eval()
+
+        df_h, df_whf, globs = dataset.load_holdout_benchmark_data(phi_val=phi)
+        x_t = df_h["x_m"].values / config.L_0
+        y_t = df_h["y_m"].values / config.L_0
+        z_t = df_h["z_m"].values / config.L_0
+        p_t = df_h["phi"].values
+        X_ten = torch.tensor(np.stack([x_t, y_t, z_t, p_t], axis=1), dtype=config.TORCH_DTYPE, device=device)
+
+        xw_t = np.full(len(df_whf), config.R_CHAMBER / config.L_0)
+        yw_t = np.zeros(len(df_whf))
+        zw_t = df_whf["z_m"].values / config.L_0
+        pw_t = np.full(len(df_whf), phi)
+        Xw_ten = torch.tensor(np.stack([xw_t, yw_t, zw_t, pw_t], axis=1), dtype=config.TORCH_DTYPE, device=device)
+
+        with torch.no_grad():
+            out = model(X_ten)
+            w_p = out["w"].cpu().numpy().flatten() * config.U_0
+            u_r = out["u"].cpu().numpy().flatten()
+            v_r = out["v"].cpu().numpy().flatten()
+            r_t = np.sqrt(x_t ** 2 + y_t ** 2 + 1e-8)
+            v_p = ((x_t * v_r - y_t * u_r) / r_t) * config.U_0
+            pr_p = out["p"].cpu().numpy().flatten() * config.P_REF
+            T_p = out["T"].cpu().numpy().flatten() * (config.T_AD - config.T_0) + config.T_0
+            oh_p = out["X_OH"].cpu().numpy().flatten() * config.OH_REF
+            qw_p = model(Xw_ten)["q_wall"].cpu().numpy().flatten() * config.Q_WALL_REF
+
+        # Unweighted PDE RMS
+        sampler = CombustorCollocationSampler(seed=config.RANDOM_SEED + int(round(phi * 1000)))
+        x_pde = sampler.sample_interior_points(2000).detach()
+        x_pde[:, 3] = phi
+        x_pde = x_pde.to(device).requires_grad_(True)
+        pde_res = loss_eng.pde_residuals(model, x_pde)
+        pde_rms = {
+            "continuity_rms": float(torch.sqrt(pde_res["loss_cont"]).item()),
+            "momentum_rms": float(torch.sqrt(pde_res["loss_mom"] / 3.0).item()),
+            "swirl_rms": float(torch.sqrt(pde_res["loss_swirl"]).item()),
+            "energy_rms": float(torch.sqrt(pde_res["loss_energy"]).item()),
+            "species_rms": float(torch.sqrt(pde_res["loss_species"]).item()),
+        }
+
+        # Linear interpolation baseline if bracketed
+        interp_m = None
+        if fold["bracket"] is not None:
+            phi_lo, phi_hi = fold["bracket"]
+            alpha = (phi - phi_lo) / (phi_hi - phi_lo)
+            df_lo, _, _ = dataset.load_holdout_benchmark_data(phi_val=phi_lo)
+            df_hi, _, _ = dataset.load_holdout_benchmark_data(phi_val=phi_hi)
+            m_lo = df_lo.groupby(["station", "x_m"])[["w_z", "v_th", "p", "T", "X_OH"]].mean()
+            m_hi = df_hi.groupby(["station", "x_m"])[["w_z", "v_th", "p", "T", "X_OH"]].mean()
+            interp_m = {}
+            for col, k_name in [("w_z", "axial_velocity_Wz"), ("v_th", "tangential_velocity_Vth"),
+                                ("p", "static_pressure_p"), ("T", "static_temperature_T"), ("X_OH", "OH_mole_fraction")]:
+                v_interp = [
+                    float((1.0 - alpha) * m_lo.loc[(row["station"], row["x_m"]), col]
+                          + alpha * m_hi.loc[(row["station"], row["x_m"]), col])
+                    for _, row in df_h.iterrows()
+                ]
+                interp_m[k_name] = calc_metrics(df_h[col].values, v_interp)
+
+        fold_res = {
+            "phi": phi,
+            "regime": fold["regime"],
+            "checkpoint": fold["ckpt"],
+            "sha256": sha,
+            "variables": {
+                "axial_velocity_Wz": calc_metrics(df_h["w_z"].values, w_p),
+                "tangential_velocity_Vth": calc_metrics(df_h["v_th"].values, v_p),
+                "static_pressure_p": calc_metrics(df_h["p"].values, pr_p),
+                "static_temperature_T": calc_metrics(df_h["T"].values, T_p),
+                "OH_mole_fraction": calc_metrics(df_h["X_OH"].values, oh_p),
+                "wall_heat_flux_qw": calc_metrics(df_whf["q_wall"].values, qw_p),
+            },
+            "unweighted_pde_rms": pde_rms,
+            "linear_interpolation": interp_m,
+            "globals_cfd": globs,
+        }
+        loto_report["folds"][f"phi_{phi:.3f}"] = fold_res
+        v = fold_res["variables"]
+        print(
+            f"  Phi={phi:.3f} ({fold['regime']:13s}) | "
+            f"Wz={v['axial_velocity_Wz']['rel_l2_pct']:5.2f}% | "
+            f"Vth={v['tangential_velocity_Vth']['rel_l2_pct']:5.2f}% | "
+            f"p={v['static_pressure_p']['rel_l2_pct']:5.2f}% | "
+            f"T={v['static_temperature_T']['rel_l2_pct']:5.2f}% | "
+            f"OH={v['OH_mole_fraction']['rel_l2_pct']:5.2f}% | "
+            f"qw={v['wall_heat_flux_qw']['rel_l2_pct']:5.2f}%",
+            flush=True,
+        )
+
+    out_json = os.path.join(data_dir, "loto_cv_report.json")
+    with open(out_json, "w") as f:
+        json.dump(loto_report, f, indent=2)
+    print(f"\nSaved 3-fold LOCO-CV report to: {out_json}")
+    return loto_report
+
+
 if __name__ == "__main__":
-    evaluate_multi_physics_holdout()
+    import argparse
+    parser = argparse.ArgumentParser(description="Evaluate HC-C4-PINN")
+    parser.add_argument("--loto", action="store_true", help="Run full 3-fold LOCO-CV evaluation")
+    args = parser.parse_args()
+    if args.loto:
+        evaluate_loto_cv()
+    else:
+        evaluate_multi_physics_holdout()
